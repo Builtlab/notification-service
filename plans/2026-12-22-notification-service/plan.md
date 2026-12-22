@@ -25,6 +25,9 @@ Build a centralized, extensible Go microservice (`notification-service`) that ot
 | Phase 3 | `feat/email-providers` | Cloudflare REST API provider, SMTP provider (implicit TLS/STARTTLS/plain), Log provider, FCM & SMS extension stubs, unit tests | Done |
 | Phase 4 | `feat/dispatcher-and-broker-abstraction` | Core `Dispatcher` (validation, template render, idempotency, exponential backoff retry, status tracking) + `broker` interfaces + in-memory async worker pool | Done |
 | Phase 5 | `feat/http-api-and-server` | HTTP REST API (`net/http` Go 1.25), API key auth, request ID & logging middleware, health/ready probes, `cmd/server` entrypoint, integration tests, README | Done |
+| Fix | `fix/cloudflare-email-payload` | Fix Cloudflare Email API `from` object payload format (`{address, name}`) and `CLOUDFLARE_ACCOUNT_ID` validation | Done |
+| Phase 6 | `feat/postgres-persistence` | PostgreSQL store (`pgx/v5`), embedded auto-migrations (`notifications`, `notification_attempts`), durable idempotency, history listing API | Done |
+| Phase 7 | `feat/redis-queue-broker` | Redis Streams broker (`go-redis/v9`) with consumer groups, `XAUTOCLAIM`, DLQ stream, and full Docker Compose stack (Postgres + Redis + Mailpit) | Done |
 
 ## Acceptance Criteria
 - `go test -race ./...` passes across all packages.

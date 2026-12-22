@@ -9,6 +9,10 @@ services:
       LOG_FORMAT: json
       HTTP_ADDR: ":8080"
       API_KEYS: "dev-secret-key-change-me"
+      DATABASE_URL: "postgres://notif:notif@postgres:5432/notifications?sslmode=disable"
+      DATABASE_AUTO_MIGRATE: "true"
+      BROKER_DRIVER: "redis"
+      REDIS_ADDR: "redis:6379"
       EMAIL_PROVIDER: "smtp"
       EMAIL_DEFAULT_FROM: "no-reply@local.test"
       EMAIL_DEFAULT_FROM_NAME: "Notification Service"
@@ -16,7 +20,41 @@ services:
       SMTP_PORT: "1025"
       SMTP_TLS_MODE: "none"
     depends_on:
-      - mailpit
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: notif
+      POSTGRES_PASSWORD: notif
+      POSTGRES_DB: notifications
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notif -d notifications"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   # Local SMTP catcher & web inbox (http://localhost:8025)
   mailpit:
@@ -24,3 +62,7 @@ services:
     ports:
       - "1025:1025"
       - "8025:8025"
+
+volumes:
+  postgres_data:
+  redis_data:

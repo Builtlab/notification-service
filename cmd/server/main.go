@@ -69,11 +69,40 @@ func run() error {
 		store = service.NewMemoryStore(cfg.Broker.IdempotencyTTL)
 	}
 
-	memBroker := broker.NewMemoryBroker(cfg.Broker.Concurrency, cfg.Broker.BufferSize, log)
+	var (
+		pub      broker.Publisher
+		consumer broker.Consumer
+	)
+	switch cfg.Broker.Driver {
+	case "redis":
+		rb, err := broker.NewRedisBroker(ctx, broker.RedisConfig{
+			Addr:          cfg.Redis.Addr,
+			Password:      cfg.Redis.Password,
+			DB:            cfg.Redis.DB,
+			Stream:        cfg.Redis.Stream,
+			DLQStream:     cfg.Redis.DLQStream,
+			Group:         cfg.Redis.Group,
+			Consumer:      cfg.Redis.Consumer,
+			Concurrency:   cfg.Broker.Concurrency,
+			MaxLen:        cfg.Redis.MaxLen,
+			BlockTimeout:  cfg.Redis.BlockTimeout,
+			ClaimIdleTime: cfg.Redis.ClaimIdleTime,
+		}, log)
+		if err != nil {
+			return fmt.Errorf("init redis broker: %w", err)
+		}
+		pub = rb
+		consumer = rb
+	default:
+		mb := broker.NewMemoryBroker(cfg.Broker.Concurrency, cfg.Broker.BufferSize, log)
+		pub = mb
+		consumer = mb
+	}
+
 	dispatcher := service.NewDispatcher(
 		registry,
 		tmplEngine,
-		memBroker,
+		pub,
 		store,
 		service.RetryPolicy{
 			MaxAttempts:    cfg.Broker.MaxRetries,
@@ -83,7 +112,7 @@ func run() error {
 		log,
 	)
 
-	if err := memBroker.Start(ctx, dispatcher.Process); err != nil {
+	if err := consumer.Start(ctx, dispatcher.Process); err != nil {
 		return fmt.Errorf("start broker: %w", err)
 	}
 
@@ -126,7 +155,7 @@ func run() error {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Error("http server shutdown error", "error", err)
 	}
-	if err := memBroker.Close(); err != nil {
+	if err := consumer.Close(); err != nil {
 		log.Error("broker close error", "error", err)
 	}
 

@@ -15,6 +15,7 @@ type Config struct {
 	HTTP       HTTPConfig
 	Auth       AuthConfig
 	Database   DatabaseConfig
+	Redis      RedisConfig
 	Email      EmailConfig
 	Cloudflare CloudflareConfig
 	SMTP       SMTPConfig
@@ -26,6 +27,19 @@ type DatabaseConfig struct {
 	URL         string
 	MaxConns    int32
 	AutoMigrate bool
+}
+
+type RedisConfig struct {
+	Addr          string
+	Password      string
+	DB            int
+	Stream        string
+	DLQStream     string
+	Group         string
+	Consumer      string
+	MaxLen        int64
+	BlockTimeout  time.Duration
+	ClaimIdleTime time.Duration
 }
 
 type AppConfig struct {
@@ -105,6 +119,18 @@ func Load() (Config, error) {
 			MaxConns:    int32(getInt("DATABASE_MAX_CONNS", 10)),
 			AutoMigrate: getBool("DATABASE_AUTO_MIGRATE", true),
 		},
+		Redis: RedisConfig{
+			Addr:          getEnv("REDIS_ADDR", "localhost:6379"),
+			Password:      getEnv("REDIS_PASSWORD", ""),
+			DB:            getInt("REDIS_DB", 0),
+			Stream:        getEnv("REDIS_STREAM", "notifications:stream"),
+			DLQStream:     getEnv("REDIS_DLQ_STREAM", "notifications:dlq"),
+			Group:         getEnv("REDIS_GROUP", "notification-workers"),
+			Consumer:      getEnv("REDIS_CONSUMER", ""),
+			MaxLen:        int64(getInt("REDIS_STREAM_MAXLEN", 100000)),
+			BlockTimeout:  getDuration("REDIS_BLOCK_TIMEOUT", 2*time.Second),
+			ClaimIdleTime: getDuration("REDIS_CLAIM_IDLE_TIME", 60*time.Second),
+		},
 		Email: EmailConfig{
 			Provider:        strings.ToLower(getEnv("EMAIL_PROVIDER", "log")),
 			DefaultFrom:     getEnv("EMAIL_DEFAULT_FROM", "no-reply@example.com"),
@@ -177,6 +203,14 @@ func (c Config) Validate() error {
 
 	if c.App.Env == "production" && len(c.Auth.APIKeys) == 0 {
 		return fmt.Errorf("API_KEYS must be configured in production")
+	}
+	switch c.Broker.Driver {
+	case "memory", "redis":
+	default:
+		return fmt.Errorf("unsupported BROKER_DRIVER %q (allowed: memory, redis)", c.Broker.Driver)
+	}
+	if c.Broker.Driver == "redis" && c.Redis.Addr == "" {
+		return fmt.Errorf("REDIS_ADDR is required when BROKER_DRIVER=redis")
 	}
 	if c.Broker.Concurrency < 1 {
 		return fmt.Errorf("WORKER_CONCURRENCY must be >= 1")
