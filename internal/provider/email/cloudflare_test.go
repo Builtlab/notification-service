@@ -56,6 +56,10 @@ func TestCloudflareSender_Success(t *testing.T) {
 	if len(gotReq.To) != 1 || gotReq.To[0] != "alice@example.com" {
 		t.Errorf("to = %v", gotReq.To)
 	}
+	fromMap, ok := gotReq.From.(map[string]any)
+	if !ok || fromMap["address"] != "no-reply@example.com" || fromMap["name"] != "Notif Service" {
+		t.Errorf("from = %#v, want object with address and name", gotReq.From)
+	}
 	if res.ProviderMessageID != "cf-msg-123" || res.Status != domain.StatusSent {
 		t.Errorf("unexpected result: %+v", res)
 	}
