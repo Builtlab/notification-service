@@ -1,0 +1,149 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/QuDaMyker/notification-service/internal/channel"
+	"github.com/QuDaMyker/notification-service/internal/config"
+	"github.com/QuDaMyker/notification-service/internal/logger"
+	emailprovider "github.com/QuDaMyker/notification-service/internal/provider/email"
+	"github.com/QuDaMyker/notification-service/internal/service"
+	"github.com/QuDaMyker/notification-service/internal/template"
+	"github.com/QuDaMyker/notification-service/internal/transport/broker"
+	"github.com/QuDaMyker/notification-service/internal/transport/httpapi"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "fatal: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	log := logger.New(cfg.App.LogLevel, cfg.App.LogFormat)
+
+	tmplEngine, err := template.NewEngine(cfg.Templates.Dir)
+	if err != nil {
+		return fmt.Errorf("init template engine: %w", err)
+	}
+
+	registry := channel.NewRegistry()
+	emailSender, err := buildEmailSender(cfg, log)
+	if err != nil {
+		return err
+	}
+	registry.Register(emailSender)
+
+	// Future channels can be wired here once credentials are configured:
+	// registry.Register(fcm.NewSender(...))
+	// registry.Register(sms.NewSender(...))
+
+	memBroker := broker.NewMemoryBroker(cfg.Broker.Concurrency, cfg.Broker.BufferSize, log)
+	store := service.NewMemoryStore(cfg.Broker.IdempotencyTTL)
+	dispatcher := service.NewDispatcher(
+		registry,
+		tmplEngine,
+		memBroker,
+		store,
+		service.RetryPolicy{
+			MaxAttempts:    cfg.Broker.MaxRetries,
+			InitialBackoff: cfg.Broker.InitialBackoff,
+			MaxBackoff:     cfg.Broker.MaxBackoff,
+		},
+		log,
+	)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := memBroker.Start(ctx, dispatcher.Process); err != nil {
+		return fmt.Errorf("start broker: %w", err)
+	}
+
+	httpHandler := httpapi.NewServer(dispatcher, cfg.Auth.APIKeys, log)
+	httpServer := &http.Server{
+		Addr:         cfg.HTTP.Addr,
+		Handler:      httpHandler,
+		ReadTimeout:  cfg.HTTP.ReadTimeout,
+		WriteTimeout: cfg.HTTP.WriteTimeout,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Info("notification-service started",
+			"addr", cfg.HTTP.Addr,
+			"env", cfg.App.Env,
+			"email_provider", emailSender.Name(),
+			"broker_driver", cfg.Broker.Driver,
+			"templates_loaded", len(tmplEngine.List()),
+		)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return fmt.Errorf("http server error: %w", err)
+		}
+	case <-ctx.Done():
+		log.Info("shutdown signal received, draining connections and queue")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
+	defer cancel()
+
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		log.Error("http server shutdown error", "error", err)
+	}
+	if err := memBroker.Close(); err != nil {
+		log.Error("broker close error", "error", err)
+	}
+
+	log.Info("notification-service stopped cleanly")
+	return nil
+}
+
+func buildEmailSender(cfg config.Config, log *slog.Logger) (channel.Sender, error) {
+	switch cfg.Email.Provider {
+	case "cloudflare":
+		return emailprovider.NewCloudflareSender(emailprovider.CloudflareConfig{
+			AccountID:   cfg.Cloudflare.AccountID,
+			APIToken:    cfg.Cloudflare.APIToken,
+			BaseURL:     cfg.Cloudflare.BaseURL,
+			HTTPTimeout: cfg.Cloudflare.HTTPTimeout,
+			DefaultFrom: cfg.Email.DefaultFrom,
+			DefaultName: cfg.Email.DefaultFromName,
+		}), nil
+	case "smtp":
+		return emailprovider.NewSMTPSender(emailprovider.SMTPConfig{
+			Host:        cfg.SMTP.Host,
+			Port:        cfg.SMTP.Port,
+			Username:    cfg.SMTP.Username,
+			Password:    cfg.SMTP.Password,
+			TLSMode:     cfg.SMTP.TLSMode,
+			Timeout:     cfg.SMTP.Timeout,
+			DefaultFrom: cfg.Email.DefaultFrom,
+			DefaultName: cfg.Email.DefaultFromName,
+		}), nil
+	case "log":
+		return emailprovider.NewLogSender(log, cfg.Email.DefaultFrom), nil
+	default:
+		return nil, fmt.Errorf("unsupported email provider: %s", cfg.Email.Provider)
+	}
+}
