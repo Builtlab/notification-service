@@ -139,6 +139,9 @@ func (c Config) Validate() error {
 		if c.Cloudflare.AccountID == "" {
 			return fmt.Errorf("CLOUDFLARE_ACCOUNT_ID is required when EMAIL_PROVIDER=cloudflare")
 		}
+		if strings.Contains(c.Cloudflare.AccountID, "@") {
+			return fmt.Errorf("CLOUDFLARE_ACCOUNT_ID must be your 32-char hex Cloudflare Account ID, not an email address")
+		}
 		if c.Cloudflare.APIToken == "" {
 			return fmt.Errorf("CLOUDFLARE_API_TOKEN is required when EMAIL_PROVIDER=cloudflare")
 		}

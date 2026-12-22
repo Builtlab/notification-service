@@ -54,8 +54,13 @@ func NewCloudflareSender(cfg CloudflareConfig) *CloudflareSender {
 func (s *CloudflareSender) Channel() domain.Channel { return domain.ChannelEmail }
 func (s *CloudflareSender) Name() string            { return "cloudflare_api" }
 
+type cloudflareAddress struct {
+	Address string `json:"address"`
+	Name    string `json:"name,omitempty"`
+}
+
 type cloudflareSendRequest struct {
-	From    string            `json:"from"`
+	From    any               `json:"from"`
 	To      []string          `json:"to"`
 	CC      []string          `json:"cc,omitempty"`
 	BCC     []string          `json:"bcc,omitempty"`
@@ -80,10 +85,12 @@ type cloudflareSendResponse struct {
 
 // Send dispatches an email through Cloudflare Email Service REST API.
 func (s *CloudflareSender) Send(ctx context.Context, msg domain.RenderedMessage) (domain.SendResult, error) {
-	from := formatAddress(
-		firstNonEmpty(msg.From, s.cfg.DefaultFrom),
-		firstNonEmpty(msg.FromName, s.cfg.DefaultName),
-	)
+	fromAddr := firstNonEmpty(msg.From, s.cfg.DefaultFrom)
+	fromName := firstNonEmpty(msg.FromName, s.cfg.DefaultName)
+	var from any = fromAddr
+	if fromName != "" {
+		from = cloudflareAddress{Address: fromAddr, Name: fromName}
+	}
 
 	payload := cloudflareSendRequest{
 		From:    from,
