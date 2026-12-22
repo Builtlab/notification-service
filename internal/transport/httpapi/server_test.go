@@ -149,4 +149,22 @@ func TestHTTPAPI_SendSyncAndAsyncAndPreview(t *testing.T) {
 	if finalRes.Status != domain.StatusSent {
 		t.Fatalf("expected StatusSent after async drain, got %s", finalRes.Status)
 	}
+
+	// 5. List history
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/notifications?channel=email&status=sent", nil)
+	req.Header.Set("X-API-Key", "secret-123")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/notifications = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal list response: %v", err)
+	}
+	if listResp.Count < 2 {
+		t.Fatalf("expected at least 2 notifications in history, got %d", listResp.Count)
+	}
 }

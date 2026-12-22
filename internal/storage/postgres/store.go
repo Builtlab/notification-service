@@ -1,0 +1,340 @@
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/QuDaMyker/notification-service/internal/domain"
+	"github.com/QuDaMyker/notification-service/internal/service"
+	"github.com/QuDaMyker/notification-service/migrations"
+)
+
+// Store implements service.Store backed by PostgreSQL using pgxpool.
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+// NewStore connects to PostgreSQL, verifies connectivity, and optionally runs embedded migrations.
+func NewStore(ctx context.Context, databaseURL string, maxConns int32, autoMigrate bool) (*Store, error) {
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse database url: %w", err)
+	}
+	if maxConns > 0 {
+		cfg.MaxConns = maxConns
+	}
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("create pgx pool: %w", err)
+	}
+
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+
+	s := &Store{pool: pool}
+	if autoMigrate {
+		if err := s.Migrate(ctx); err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("run postgres migrations: %w", err)
+		}
+	}
+	return s, nil
+}
+
+// Close closes the underlying PostgreSQL connection pool.
+func (s *Store) Close() {
+	if s.pool != nil {
+		s.pool.Close()
+	}
+}
+
+// Ping verifies PostgreSQL connectivity.
+func (s *Store) Ping(ctx context.Context) error {
+	return s.pool.Ping(ctx)
+}
+
+// Migrate executes all embedded SQL migration files in lexical order.
+func (s *Store) Migrate(ctx context.Context) error {
+	entries, err := fs.ReadDir(migrations.FS, ".")
+	if err != nil {
+		return err
+	}
+
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			files = append(files, e.Name())
+		}
+	}
+	sort.Strings(files)
+
+	if _, err := s.pool.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version TEXT PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)
+	`); err != nil {
+		return err
+	}
+
+	for _, name := range files {
+		var exists bool
+		err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)`, name).Scan(&exists)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+
+		sqlBytes, err := fs.ReadFile(migrations.FS, name)
+		if err != nil {
+			return err
+		}
+
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, string(sqlBytes)); err != nil {
+			_ = tx.Rollback(ctx)
+			return fmt.Errorf("apply migration %s: %w", name, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, name); err != nil {
+			_ = tx.Rollback(ctx)
+			return fmt.Errorf("record migration %s: %w", name, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit migration %s: %w", name, err)
+		}
+	}
+
+	return nil
+}
+
+// Save upserts a notification record into PostgreSQL.
+func (s *Store) Save(ctx context.Context, rec service.NotificationRecord) error {
+	recipientJSON, err := json.Marshal(rec.Recipient)
+	if err != nil {
+		recipientJSON = []byte("{}")
+	}
+	metaJSON, err := json.Marshal(rec.Metadata)
+	if err != nil || string(metaJSON) == "null" {
+		metaJSON = []byte("{}")
+	}
+
+	var idempKey *string
+	if strings.TrimSpace(rec.IdempotencyKey) != "" {
+		k := strings.TrimSpace(rec.IdempotencyKey)
+		idempKey = &k
+	}
+
+	const q = `
+		INSERT INTO notifications (
+			id, idempotency_key, app_id, channel,
+			recipient_email, recipient_device_token, recipient_phone, recipient_json,
+			template, subject, status, provider, provider_message_id,
+			attempts, error, metadata_json, created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4,
+			$5, $6, $7, $8,
+			$9, $10, $11, $12, $13,
+			$14, $15, $16, $17, $18
+		)
+		ON CONFLICT (id) DO UPDATE SET
+			status = EXCLUDED.status,
+			provider = CASE WHEN EXCLUDED.provider <> '' THEN EXCLUDED.provider ELSE notifications.provider END,
+			provider_message_id = CASE WHEN EXCLUDED.provider_message_id <> '' THEN EXCLUDED.provider_message_id ELSE notifications.provider_message_id END,
+			attempts = GREATEST(notifications.attempts, EXCLUDED.attempts),
+			error = EXCLUDED.error,
+			subject = CASE WHEN EXCLUDED.subject <> '' THEN EXCLUDED.subject ELSE notifications.subject END,
+			updated_at = EXCLUDED.updated_at
+	`
+
+	_, err = s.pool.Exec(ctx, q,
+		rec.Result.NotificationID,
+		idempKey,
+		rec.AppID,
+		string(rec.Result.Channel),
+		rec.Recipient.Email,
+		rec.Recipient.DeviceToken,
+		rec.Recipient.Phone,
+		recipientJSON,
+		rec.Template,
+		rec.Subject,
+		string(rec.Result.Status),
+		rec.Result.Provider,
+		rec.Result.ProviderMessageID,
+		rec.Result.Attempts,
+		rec.Result.Error,
+		metaJSON,
+		rec.Result.CreatedAt,
+		rec.Result.UpdatedAt,
+	)
+	return err
+}
+
+// RecordAttempt inserts an audit record for a single provider delivery attempt.
+func (s *Store) RecordAttempt(ctx context.Context, a service.DeliveryAttempt) error {
+	const q = `
+		INSERT INTO notification_attempts (
+			notification_id, attempt_number, provider, status,
+			status_code, retryable, error, duration_ms, created_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`
+	createdAt := a.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	_, err := s.pool.Exec(ctx, q,
+		a.NotificationID,
+		a.AttemptNumber,
+		a.Provider,
+		string(a.Status),
+		a.StatusCode,
+		a.Retryable,
+		a.Error,
+		a.DurationMs,
+		createdAt,
+	)
+	return err
+}
+
+// GetByID retrieves a notification's latest status by ID.
+func (s *Store) GetByID(ctx context.Context, id string) (domain.SendResult, bool, error) {
+	const q = `
+		SELECT id, channel, provider, provider_message_id, status, attempts, error, created_at, updated_at
+		FROM notifications
+		WHERE id = $1
+	`
+	return s.scanSendResult(ctx, q, id)
+}
+
+// GetByIdempotencyKey retrieves a notification's latest status by its idempotency key.
+func (s *Store) GetByIdempotencyKey(ctx context.Context, key string) (domain.SendResult, bool, error) {
+	if strings.TrimSpace(key) == "" {
+		return domain.SendResult{}, false, nil
+	}
+	const q = `
+		SELECT id, channel, provider, provider_message_id, status, attempts, error, created_at, updated_at
+		FROM notifications
+		WHERE idempotency_key = $1
+	`
+	return s.scanSendResult(ctx, q, strings.TrimSpace(key))
+}
+
+func (s *Store) scanSendResult(ctx context.Context, query string, arg any) (domain.SendResult, bool, error) {
+	var res domain.SendResult
+	var ch, status string
+	err := s.pool.QueryRow(ctx, query, arg).Scan(
+		&res.NotificationID,
+		&ch,
+		&res.Provider,
+		&res.ProviderMessageID,
+		&status,
+		&res.Attempts,
+		&res.Error,
+		&res.CreatedAt,
+		&res.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.SendResult{}, false, nil
+	}
+	if err != nil {
+		return domain.SendResult{}, false, err
+	}
+	res.Channel = domain.Channel(ch)
+	res.Status = domain.Status(status)
+	return res, true, nil
+}
+
+// List returns paginated notification history filtered by app_id, channel, and status.
+func (s *Store) List(ctx context.Context, filter service.ListFilter) ([]service.NotificationSummary, error) {
+	limit := filter.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	var conds []string
+	var args []any
+	argIdx := 1
+
+	if filter.AppID != "" {
+		conds = append(conds, fmt.Sprintf("app_id = $%d", argIdx))
+		args = append(args, filter.AppID)
+		argIdx++
+	}
+	if filter.Channel != "" {
+		conds = append(conds, fmt.Sprintf("channel = $%d", argIdx))
+		args = append(args, string(filter.Channel))
+		argIdx++
+	}
+	if filter.Status != "" {
+		conds = append(conds, fmt.Sprintf("status = $%d", argIdx))
+		args = append(args, string(filter.Status))
+		argIdx++
+	}
+
+	q := `
+		SELECT id, app_id, channel, recipient_email, recipient_phone, template, subject,
+		       status, provider, provider_message_id, attempts, error, created_at, updated_at
+		FROM notifications
+	`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d OFFSET $%d", argIdx, argIdx+1)
+	args = append(args, limit, offset)
+
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]service.NotificationSummary, 0, limit)
+	for rows.Next() {
+		var item service.NotificationSummary
+		var ch, status string
+		if err := rows.Scan(
+			&item.NotificationID,
+			&item.AppID,
+			&ch,
+			&item.RecipientEmail,
+			&item.RecipientPhone,
+			&item.Template,
+			&item.Subject,
+			&status,
+			&item.Provider,
+			&item.ProviderMessageID,
+			&item.Attempts,
+			&item.Error,
+			&item.CreatedAt,
+			&item.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		item.Channel = domain.Channel(ch)
+		item.Status = domain.Status(status)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}

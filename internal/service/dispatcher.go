@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -23,7 +24,7 @@ type RetryPolicy struct {
 }
 
 // Dispatcher orchestrates validation, idempotency, template rendering, async queuing, and retries.
-// It is transport-agnostic and shared by HTTP handlers and future RabbitMQ/Kafka consumers.
+// It is transport-agnostic and shared by HTTP handlers and broker consumers (Memory, Redis, RabbitMQ, Kafka).
 type Dispatcher struct {
 	registry  *channel.Registry
 	templates *template.Engine
@@ -71,7 +72,9 @@ func NewDispatcher(
 // If n.Async is true and a broker Publisher is configured, it validates, renders, enqueues,
 // and returns immediately with StatusQueued.
 func (d *Dispatcher) Send(ctx context.Context, n domain.Notification) (domain.SendResult, error) {
-	if existing, ok := d.store.GetByIdempotencyKey(n.IdempotencyKey); ok {
+	if existing, ok, err := d.store.GetByIdempotencyKey(ctx, n.IdempotencyKey); err != nil {
+		d.log.Warn("idempotency lookup failed", "error", err)
+	} else if ok {
 		d.log.Info("returning cached idempotent notification result",
 			"notification_id", existing.NotificationID,
 			"idempotency_key", n.IdempotencyKey,
@@ -109,13 +112,13 @@ func (d *Dispatcher) Send(ctx context.Context, n domain.Notification) (domain.Se
 			CreatedAt:      n.CreatedAt,
 			UpdatedAt:      time.Now().UTC(),
 		}
-		d.store.Save(queued, n.IdempotencyKey)
+		d.saveRecord(ctx, n, rendered.Subject, queued)
 
 		if err := d.publisher.Publish(ctx, n); err != nil {
 			queued.Status = domain.StatusFailed
 			queued.Error = err.Error()
 			queued.UpdatedAt = time.Now().UTC()
-			d.store.Save(queued, n.IdempotencyKey)
+			d.saveRecord(ctx, n, rendered.Subject, queued)
 			return queued, err
 		}
 		return queued, nil
@@ -124,7 +127,7 @@ func (d *Dispatcher) Send(ctx context.Context, n domain.Notification) (domain.Se
 	return d.deliverWithRetry(ctx, n, rendered)
 }
 
-// Process is the broker.Handler entrypoint used by async workers (MemoryBroker, RabbitMQ, Kafka).
+// Process is the broker.Handler entrypoint used by async workers (MemoryBroker, RedisBroker, RabbitMQ, Kafka).
 func (d *Dispatcher) Process(ctx context.Context, n domain.Notification) error {
 	if err := n.Validate(); err != nil {
 		return err
@@ -139,14 +142,14 @@ func (d *Dispatcher) Process(ctx context.Context, n domain.Notification) error {
 	rendered, err := d.render(n)
 	if err != nil {
 		now := time.Now().UTC()
-		d.store.Save(domain.SendResult{
+		d.saveRecord(ctx, n, n.Subject, domain.SendResult{
 			NotificationID: n.ID,
 			Channel:        n.Channel,
 			Status:         domain.StatusFailed,
 			Error:          err.Error(),
 			CreatedAt:      n.CreatedAt,
 			UpdatedAt:      now,
-		}, n.IdempotencyKey)
+		})
 		return err
 	}
 
@@ -181,12 +184,25 @@ func (d *Dispatcher) SendBatch(ctx context.Context, items []domain.Notification)
 }
 
 // GetStatus returns the latest known delivery result for a notification ID.
-func (d *Dispatcher) GetStatus(id string) (domain.SendResult, error) {
-	res, ok := d.store.GetByID(id)
+func (d *Dispatcher) GetStatus(ctx context.Context, id string) (domain.SendResult, error) {
+	res, ok, err := d.store.GetByID(ctx, id)
+	if err != nil {
+		return domain.SendResult{}, err
+	}
 	if !ok {
 		return domain.SendResult{}, domain.ErrNotificationNotFound
 	}
 	return res, nil
+}
+
+// ListNotifications returns notification delivery history matching filter.
+func (d *Dispatcher) ListNotifications(ctx context.Context, filter ListFilter) ([]NotificationSummary, error) {
+	return d.store.List(ctx, filter)
+}
+
+// PingStore checks persistence backend health.
+func (d *Dispatcher) PingStore(ctx context.Context) error {
+	return d.store.Ping(ctx)
 }
 
 // ListTemplates exposes available templates from the template engine.
@@ -246,9 +262,11 @@ func (d *Dispatcher) deliverWithRetry(ctx context.Context, n domain.Notification
 
 	var lastErr error
 	backoff := d.retry.InitialBackoff
+	attemptsRun := 0
 
 	for attempt := 1; attempt <= d.retry.MaxAttempts; attempt++ {
-		d.store.Save(domain.SendResult{
+		attemptsRun = attempt
+		d.saveRecord(ctx, n, msg.Subject, domain.SendResult{
 			NotificationID: n.ID,
 			Channel:        n.Channel,
 			Provider:       sender.Name(),
@@ -256,9 +274,12 @@ func (d *Dispatcher) deliverWithRetry(ctx context.Context, n domain.Notification
 			Attempts:       attempt,
 			CreatedAt:      n.CreatedAt,
 			UpdatedAt:      time.Now().UTC(),
-		}, n.IdempotencyKey)
+		})
 
+		start := time.Now()
 		res, err := sender.Send(ctx, msg)
+		durationMs := time.Since(start).Milliseconds()
+
 		if err == nil {
 			res.NotificationID = n.ID
 			res.Channel = n.Channel
@@ -266,22 +287,49 @@ func (d *Dispatcher) deliverWithRetry(ctx context.Context, n domain.Notification
 			res.CreatedAt = n.CreatedAt
 			res.UpdatedAt = time.Now().UTC()
 			res.Status = domain.StatusSent
-			d.store.Save(res, n.IdempotencyKey)
+			d.saveRecord(ctx, n, msg.Subject, res)
+			d.recordAttempt(ctx, DeliveryAttempt{
+				NotificationID: n.ID,
+				AttemptNumber:  attempt,
+				Provider:       sender.Name(),
+				Status:         domain.StatusSent,
+				DurationMs:     durationMs,
+				CreatedAt:      time.Now().UTC(),
+			})
 			return res, nil
 		}
 
 		lastErr = err
+		var statusCode int
+		var de *domain.DeliveryError
+		if errors.As(err, &de) {
+			statusCode = de.StatusCode
+		}
+		retryable := domain.IsRetryable(err)
+
+		d.recordAttempt(ctx, DeliveryAttempt{
+			NotificationID: n.ID,
+			AttemptNumber:  attempt,
+			Provider:       sender.Name(),
+			Status:         domain.StatusFailed,
+			StatusCode:     statusCode,
+			Retryable:      retryable,
+			Error:          err.Error(),
+			DurationMs:     durationMs,
+			CreatedAt:      time.Now().UTC(),
+		})
+
 		d.log.Warn("notification delivery attempt failed",
 			"notification_id", n.ID,
 			"channel", n.Channel,
 			"provider", sender.Name(),
 			"attempt", attempt,
 			"max_attempts", d.retry.MaxAttempts,
-			"retryable", domain.IsRetryable(err),
+			"retryable", retryable,
 			"error", err,
 		)
 
-		if !domain.IsRetryable(err) || attempt == d.retry.MaxAttempts {
+		if !retryable || attempt == d.retry.MaxAttempts {
 			break
 		}
 
@@ -304,16 +352,33 @@ failed:
 		Channel:        n.Channel,
 		Provider:       sender.Name(),
 		Status:         domain.StatusFailed,
-		Attempts:       d.retry.MaxAttempts,
+		Attempts:       attemptsRun,
 		Error:          lastErr.Error(),
 		CreatedAt:      n.CreatedAt,
 		UpdatedAt:      time.Now().UTC(),
 	}
-	if !domain.IsRetryable(lastErr) {
-		failedRes.Attempts = 1
-	}
-	d.store.Save(failedRes, n.IdempotencyKey)
+	d.saveRecord(ctx, n, msg.Subject, failedRes)
 	return failedRes, lastErr
+}
+
+func (d *Dispatcher) saveRecord(ctx context.Context, n domain.Notification, subject string, res domain.SendResult) {
+	if err := d.store.Save(ctx, NotificationRecord{
+		Result:         res,
+		IdempotencyKey: n.IdempotencyKey,
+		AppID:          n.AppID,
+		Recipient:      n.Recipient,
+		Template:       n.Template,
+		Subject:        subject,
+		Metadata:       n.Metadata,
+	}); err != nil {
+		d.log.Warn("failed to persist notification record", "notification_id", res.NotificationID, "error", err)
+	}
+}
+
+func (d *Dispatcher) recordAttempt(ctx context.Context, a DeliveryAttempt) {
+	if err := d.store.RecordAttempt(ctx, a); err != nil {
+		d.log.Warn("failed to record delivery attempt", "notification_id", a.NotificationID, "attempt", a.AttemptNumber, "error", err)
+	}
 }
 
 func newNotificationID() string {
