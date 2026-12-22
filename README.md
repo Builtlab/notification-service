@@ -9,9 +9,10 @@ Centralized, extensible notification microservice written in Go (stdlib-first, z
   - **Recommended**: `EMAIL_PROVIDER=cloudflare` (REST API `POST /accounts/{account_id}/email/sending/send` with `Authorization: Bearer <API_TOKEN>`).
   - **Fallback / Local Dev**: `EMAIL_PROVIDER=smtp` (supports Cloudflare SMTP implicit TLS on port `465`, STARTTLS on `587`, and plain SMTP for local Mailpit on `1025`).
   - **Dry-run**: `EMAIL_PROVIDER=log` for zero-credential development.
+- **PostgreSQL Persistence (`pgx/v5`)**: Auto-migrates `notifications` & `notification_attempts` tables, durable idempotency keys, delivery audit logs, and history query API (`GET /api/v1/notifications`). Falls back to in-memory store when `DATABASE_URL` is empty.
+- **Redis Streams Queue (`go-redis/v9`)**: Durable async queue (`BROKER_DRIVER=redis`) with consumer groups (`XREADGROUP`), crashed-worker reclaim (`XAUTOCLAIM`), and Dead Letter Stream (`notifications:dlq`). Falls back to in-memory worker pool when `BROKER_DRIVER=memory`.
 - **Template Engine**: Go `html/template` (auto-escaped HTML) + `text/template` (subject & plain text), with embedded default templates (`welcome`, `otp`, `reset_password`) and runtime override via `TEMPLATES_DIR`.
 - **Reliability**: Idempotency keys (`X-Idempotency-Key`), exponential backoff retry for transient errors (`429`, `5xx`, network timeouts), immediate fail-fast for permanent errors (`4xx`), and sync or async (`202 Accepted`) dispatch.
-- **Broker-Ready**: Transport-agnostic `Dispatcher` + `internal/transport/broker` (`Publisher`, `Consumer`, versioned JSON `Envelope`, and `MemoryBroker` worker pool).
 
 ---
 
@@ -83,6 +84,7 @@ All `/api/v1/*` routes require `X-API-Key: <key>` or `Authorization: Bearer <key
 | `GET` | `/readyz` | Readiness probe + registered channels |
 | `POST` | `/api/v1/notifications/send` | Send single notification (sync `200` or async `202`) |
 | `POST` | `/api/v1/notifications/batch` | Send up to 100 notifications |
+| `GET` | `/api/v1/notifications` | List notification history (`?app_id=&channel=&status=&limit=&offset=`) |
 | `GET` | `/api/v1/notifications/{id}` | Check delivery status |
 | `GET` | `/api/v1/templates` | List available templates |
 | `POST` | `/api/v1/templates/preview` | Render a template preview without sending |
