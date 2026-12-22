@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/QuDaMyker/notification-service/internal/domain"
@@ -39,6 +40,7 @@ func NewServer(dispatcher *service.Dispatcher, apiKeys []string, log *slog.Logge
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("POST /api/v1/notifications/send", s.handleSend)
 	mux.HandleFunc("POST /api/v1/notifications/batch", s.handleSendBatch)
+	mux.HandleFunc("GET /api/v1/notifications", s.handleListNotifications)
 	mux.HandleFunc("GET /api/v1/notifications/{id}", s.handleGetStatus)
 	mux.HandleFunc("GET /api/v1/templates", s.handleListTemplates)
 	mux.HandleFunc("POST /api/v1/templates/preview", s.handlePreviewTemplate)
@@ -63,7 +65,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	if err := s.dispatcher.PingStore(r.Context()); err != nil {
+		writeError(w, r, http.StatusServiceUnavailable, "STORE_UNAVAILABLE", err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "ready",
 		"channels": s.dispatcher.Channels(),
@@ -131,6 +137,28 @@ func (s *Server) handleSendBatch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+
+	items, err := s.dispatcher.ListNotifications(r.Context(), service.ListFilter{
+		AppID:   strings.TrimSpace(q.Get("app_id")),
+		Channel: domain.Channel(strings.TrimSpace(q.Get("channel"))),
+		Status:  domain.Status(strings.TrimSpace(q.Get("status"))),
+		Limit:   limit,
+		Offset:  offset,
+	})
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "LIST_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":         len(items),
+		"notifications": items,
+	})
+}
+
 func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
@@ -138,7 +166,7 @@ func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.dispatcher.GetStatus(id)
+	res, err := s.dispatcher.GetStatus(r.Context(), id)
 	if err != nil {
 		status, code := mapDomainError(err)
 		writeError(w, r, status, code, err.Error())

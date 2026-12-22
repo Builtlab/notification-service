@@ -15,6 +15,7 @@ import (
 	"github.com/QuDaMyker/notification-service/internal/logger"
 	emailprovider "github.com/QuDaMyker/notification-service/internal/provider/email"
 	"github.com/QuDaMyker/notification-service/internal/service"
+	"github.com/QuDaMyker/notification-service/internal/storage/postgres"
 	"github.com/QuDaMyker/notification-service/internal/template"
 	"github.com/QuDaMyker/notification-service/internal/transport/broker"
 	"github.com/QuDaMyker/notification-service/internal/transport/httpapi"
@@ -51,8 +52,24 @@ func run() error {
 	// registry.Register(fcm.NewSender(...))
 	// registry.Register(sms.NewSender(...))
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var store service.Store
+	storeDriver := "memory"
+	if cfg.Database.URL != "" {
+		pgStore, err := postgres.NewStore(ctx, cfg.Database.URL, cfg.Database.MaxConns, cfg.Database.AutoMigrate)
+		if err != nil {
+			return fmt.Errorf("init postgres store: %w", err)
+		}
+		defer pgStore.Close()
+		store = pgStore
+		storeDriver = "postgres"
+	} else {
+		store = service.NewMemoryStore(cfg.Broker.IdempotencyTTL)
+	}
+
 	memBroker := broker.NewMemoryBroker(cfg.Broker.Concurrency, cfg.Broker.BufferSize, log)
-	store := service.NewMemoryStore(cfg.Broker.IdempotencyTTL)
 	dispatcher := service.NewDispatcher(
 		registry,
 		tmplEngine,
@@ -65,9 +82,6 @@ func run() error {
 		},
 		log,
 	)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	if err := memBroker.Start(ctx, dispatcher.Process); err != nil {
 		return fmt.Errorf("start broker: %w", err)
@@ -87,6 +101,7 @@ func run() error {
 			"addr", cfg.HTTP.Addr,
 			"env", cfg.App.Env,
 			"email_provider", emailSender.Name(),
+			"store_driver", storeDriver,
 			"broker_driver", cfg.Broker.Driver,
 			"templates_loaded", len(tmplEngine.List()),
 		)

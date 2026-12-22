@@ -14,11 +14,18 @@ type Config struct {
 	App        AppConfig
 	HTTP       HTTPConfig
 	Auth       AuthConfig
+	Database   DatabaseConfig
 	Email      EmailConfig
 	Cloudflare CloudflareConfig
 	SMTP       SMTPConfig
 	Templates  TemplatesConfig
 	Broker     BrokerConfig
+}
+
+type DatabaseConfig struct {
+	URL         string
+	MaxConns    int32
+	AutoMigrate bool
 }
 
 type AppConfig struct {
@@ -92,6 +99,11 @@ func Load() (Config, error) {
 		},
 		Auth: AuthConfig{
 			APIKeys: getCSV("API_KEYS"),
+		},
+		Database: DatabaseConfig{
+			URL:         getEnv("DATABASE_URL", ""),
+			MaxConns:    int32(getInt("DATABASE_MAX_CONNS", 10)),
+			AutoMigrate: getBool("DATABASE_AUTO_MIGRATE", true),
 		},
 		Email: EmailConfig{
 			Provider:        strings.ToLower(getEnv("EMAIL_PROVIDER", "log")),
@@ -229,6 +241,18 @@ func getDuration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	parsed, err := time.ParseDuration(strings.TrimSpace(v))
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func getBool(key string, fallback bool) bool {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(strings.TrimSpace(v))
 	if err != nil {
 		return fallback
 	}

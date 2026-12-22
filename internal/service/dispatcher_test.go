@@ -171,7 +171,7 @@ func TestDispatcher_AsyncBrokerDelivery(t *testing.T) {
 		t.Fatalf("Close broker: %v", err)
 	}
 
-	status, err := d.GetStatus(queued.NotificationID)
+	status, err := d.GetStatus(ctx, queued.NotificationID)
 	if err != nil {
 		t.Fatalf("GetStatus() error = %v", err)
 	}
