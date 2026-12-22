@@ -20,11 +20,11 @@ Build a centralized, extensible Go microservice (`notification-service`) that ot
 
 | Phase | Branch | Scope | Status |
 |---|---|---|---|
-| Phase 1 | `chore/project-bootstrap` | Repo init, Go module, config, logger, Dockerfile, docker-compose (Mailpit), Makefile, plan | In Progress |
-| Phase 2 | `feat/domain-and-template-engine` | Domain models, retryable error taxonomy, channel `Sender` registry, `html/template` + `text/template` engine with embedded & filesystem templates | Pending |
-| Phase 3 | `feat/email-providers` | Cloudflare REST API provider, SMTP provider (implicit TLS/STARTTLS/plain), Log provider, FCM & SMS extension stubs, unit tests | Pending |
-| Phase 4 | `feat/dispatcher-and-broker-abstraction` | Core `Dispatcher` (validation, template render, idempotency, exponential backoff retry, status tracking) + `broker` interfaces + in-memory async worker pool | Pending |
-| Phase 5 | `feat/http-api-and-server` | HTTP REST API (`net/http` Go 1.25), API key auth, request ID & logging middleware, health/ready probes, `cmd/server` entrypoint, integration tests, README | Pending |
+| Phase 1 | `chore/project-bootstrap` | Repo init, Go module, config, logger, Dockerfile, docker-compose (Mailpit), Makefile, plan | Done |
+| Phase 2 | `feat/domain-and-template-engine` | Domain models, retryable error taxonomy, channel `Sender` registry, `html/template` + `text/template` engine with embedded & filesystem templates | Done |
+| Phase 3 | `feat/email-providers` | Cloudflare REST API provider, SMTP provider (implicit TLS/STARTTLS/plain), Log provider, FCM & SMS extension stubs, unit tests | Done |
+| Phase 4 | `feat/dispatcher-and-broker-abstraction` | Core `Dispatcher` (validation, template render, idempotency, exponential backoff retry, status tracking) + `broker` interfaces + in-memory async worker pool | Done |
+| Phase 5 | `feat/http-api-and-server` | HTTP REST API (`net/http` Go 1.25), API key auth, request ID & logging middleware, health/ready probes, `cmd/server` entrypoint, integration tests, README | Done |
 
 ## Acceptance Criteria
 - `go test -race ./...` passes across all packages.

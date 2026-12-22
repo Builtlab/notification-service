@@ -1,0 +1,238 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/QuDaMyker/notification-service/internal/domain"
+	"github.com/QuDaMyker/notification-service/internal/service"
+)
+
+const (
+	maxBodyBytes  = 1 << 20 // 1 MiB
+	maxBatchItems = 100
+)
+
+// Server exposes the HTTP REST API for notification-service.
+type Server struct {
+	dispatcher *service.Dispatcher
+	log        *slog.Logger
+	handler    http.Handler
+}
+
+// NewServer creates an HTTP handler with routes and middleware configured.
+func NewServer(dispatcher *service.Dispatcher, apiKeys []string, log *slog.Logger) *Server {
+	if log == nil {
+		log = slog.Default()
+	}
+	s := &Server{
+		dispatcher: dispatcher,
+		log:        log,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /readyz", s.handleReady)
+	mux.HandleFunc("POST /api/v1/notifications/send", s.handleSend)
+	mux.HandleFunc("POST /api/v1/notifications/batch", s.handleSendBatch)
+	mux.HandleFunc("GET /api/v1/notifications/{id}", s.handleGetStatus)
+	mux.HandleFunc("GET /api/v1/templates", s.handleListTemplates)
+	mux.HandleFunc("POST /api/v1/templates/preview", s.handlePreviewTemplate)
+	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
+
+	// Compose middleware chain: requestID -> recover -> logging -> auth -> mux.
+	var h http.Handler = mux
+	h = apiKeyAuthMiddleware(apiKeys)(h)
+	h = loggingMiddleware(log)(h)
+	h = recoverMiddleware(log)(h)
+	h = requestIDMiddleware(h)
+	s.handler = h
+
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handler.ServeHTTP(w, r)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ready",
+		"channels": s.dispatcher.Channels(),
+	})
+}
+
+func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
+	var n domain.Notification
+	if err := decodeJSON(r, &n); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+
+	if n.IdempotencyKey == "" {
+		n.IdempotencyKey = strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
+	}
+	if n.AppID == "" {
+		n.AppID = strings.TrimSpace(r.Header.Get("X-App-ID"))
+	}
+
+	res, err := s.dispatcher.Send(r.Context(), n)
+	if err != nil {
+		status, code := mapDomainError(err)
+		writeError(w, r, status, code, err.Error())
+		return
+	}
+
+	httpStatus := http.StatusOK
+	if res.Status == domain.StatusQueued {
+		httpStatus = http.StatusAccepted
+	}
+	writeJSON(w, httpStatus, res)
+}
+
+type batchRequest struct {
+	Notifications []domain.Notification `json:"notifications"`
+}
+
+func (s *Server) handleSendBatch(w http.ResponseWriter, r *http.Request) {
+	var req batchRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	if len(req.Notifications) == 0 {
+		writeError(w, r, http.StatusBadRequest, "INVALID_INPUT", "notifications array must not be empty")
+		return
+	}
+	if len(req.Notifications) > maxBatchItems {
+		writeError(w, r, http.StatusBadRequest, "BATCH_TOO_LARGE", "maximum 100 notifications per batch")
+		return
+	}
+
+	appID := strings.TrimSpace(r.Header.Get("X-App-ID"))
+	for i := range req.Notifications {
+		if req.Notifications[i].AppID == "" {
+			req.Notifications[i].AppID = appID
+		}
+	}
+
+	results := s.dispatcher.SendBatch(r.Context(), req.Notifications)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":   len(results),
+		"results": results,
+	})
+}
+
+func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_INPUT", "notification id is required")
+		return
+	}
+
+	res, err := s.dispatcher.GetStatus(id)
+	if err != nil {
+		status, code := mapDomainError(err)
+		writeError(w, r, status, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListTemplates(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"templates": s.dispatcher.ListTemplates(),
+	})
+}
+
+type previewRequest struct {
+	Channel  domain.Channel `json:"channel"`
+	Template string         `json:"template"`
+	Data     map[string]any `json:"data"`
+}
+
+func (s *Server) handlePreviewTemplate(w http.ResponseWriter, r *http.Request) {
+	var req previewRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	if req.Channel == "" {
+		req.Channel = domain.ChannelEmail
+	}
+	if strings.TrimSpace(req.Template) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_INPUT", "template name is required")
+		return
+	}
+
+	rendered, err := s.dispatcher.PreviewTemplate(req.Channel, req.Template, req.Data)
+	if err != nil {
+		status, code := mapDomainError(err)
+		writeError(w, r, status, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rendered)
+}
+
+func (s *Server) handleListChannels(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"channels": s.dispatcher.Channels(),
+	})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	body := io.LimitReader(r.Body, maxBodyBytes)
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func mapDomainError(err error) (int, string) {
+	switch {
+	case errors.Is(err, domain.ErrInvalidInput):
+		return http.StatusBadRequest, "INVALID_INPUT"
+	case errors.Is(err, domain.ErrUnsupportedChannel):
+		return http.StatusBadRequest, "UNSUPPORTED_CHANNEL"
+	case errors.Is(err, domain.ErrProviderNotConfigured):
+		return http.StatusNotImplemented, "PROVIDER_NOT_CONFIGURED"
+	case errors.Is(err, domain.ErrTemplateNotFound):
+		return http.StatusNotFound, "TEMPLATE_NOT_FOUND"
+	case errors.Is(err, domain.ErrTemplateRender):
+		return http.StatusUnprocessableEntity, "TEMPLATE_RENDER_ERROR"
+	case errors.Is(err, domain.ErrNotificationNotFound):
+		return http.StatusNotFound, "NOTIFICATION_NOT_FOUND"
+	case errors.Is(err, domain.ErrQueueFull):
+		return http.StatusServiceUnavailable, "QUEUE_FULL"
+	default:
+		var de *domain.DeliveryError
+		if errors.As(err, &de) {
+			return http.StatusBadGateway, "DELIVERY_FAILED"
+		}
+		return http.StatusInternalServerError, "INTERNAL_ERROR"
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{
+		"code":       code,
+		"error":      msg,
+		"request_id": RequestIDFromContext(r.Context()),
+	})
+}
