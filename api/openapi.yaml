@@ -1,0 +1,722 @@
+openapi: 3.1.0
+info:
+  title: Notification Service API
+  version: 1.1.0
+  description: >
+    Centralized multi-channel notification microservice (Go + PostgreSQL + River + Redis).
+    Supports Cloudflare Email API / SMTP, multi-app template CRUD (multipart & JSON),
+    distributed per-service rate limiting, service API key management, and immutable audit logs with trace_id.
+servers:
+  - url: http://localhost:8080
+    description: Local development
+  - url: http://notification-service:8080
+    description: Internal Docker network (notification-network)
+  - url: http://100.84.196.69:8085
+    description: Builtlab Server
+
+security:
+  - ApiKeyHeader: []
+  - BearerAuth: []
+
+tags:
+  - name: Health
+  - name: Notifications
+  - name: Templates
+  - name: Audit
+  - name: Admin API Keys
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+
+  /readyz:
+    get:
+      tags: [Health]
+      summary: Readiness probe (pings PostgreSQL and lists active channels)
+      security: []
+      responses:
+        "200":
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ready }
+                  channels:
+                    type: array
+                    items: { $ref: "#/components/schemas/Channel" }
+        "503":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/channels:
+    get:
+      tags: [Health]
+      summary: List registered delivery channels
+      responses:
+        "200":
+          description: Active channels
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  channels:
+                    type: array
+                    items: { $ref: "#/components/schemas/Channel" }
+
+  /api/v1/notifications/send:
+    post:
+      tags: [Notifications]
+      summary: Send a single notification (sync or async/scheduled)
+      parameters:
+        - $ref: "#/components/parameters/XAppID"
+        - $ref: "#/components/parameters/XTraceID"
+        - $ref: "#/components/parameters/XRequestID"
+        - $ref: "#/components/parameters/XIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NotificationRequest" }
+      responses:
+        "200":
+          description: Delivered synchronously
+          headers:
+            X-Trace-ID: { schema: { type: string } }
+            X-RateLimit-Limit: { schema: { type: integer } }
+            X-RateLimit-Remaining: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SendResult" }
+        "202":
+          description: Queued in River for asynchronous or scheduled delivery
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SendResult" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "422": { $ref: "#/components/responses/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse" }
+
+  /api/v1/notifications/batch:
+    post:
+      tags: [Notifications]
+      summary: Send up to 100 notifications in a single batch
+      parameters:
+        - $ref: "#/components/parameters/XAppID"
+        - $ref: "#/components/parameters/XTraceID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [notifications]
+              properties:
+                notifications:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: { $ref: "#/components/schemas/NotificationRequest" }
+      responses:
+        "200":
+          description: Per-item batch dispatch results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        index: { type: integer }
+                        result: { $ref: "#/components/schemas/SendResult" }
+                        error: { type: string }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ErrorResponse" }
+
+  /api/v1/notifications:
+    get:
+      tags: [Notifications]
+      summary: List notification delivery history
+      parameters:
+        - name: trace_id
+          in: query
+          schema: { type: string }
+        - name: app_id
+          in: query
+          schema: { type: string }
+        - name: channel
+          in: query
+          schema: { $ref: "#/components/schemas/Channel" }
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/Status" }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 20, maximum: 100 }
+        - name: offset
+          in: query
+          schema: { type: integer, default: 0 }
+      responses:
+        "200":
+          description: Paginated notification summaries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+                  notifications:
+                    type: array
+                    items: { $ref: "#/components/schemas/NotificationSummary" }
+
+  /api/v1/notifications/{id}:
+    get:
+      tags: [Notifications]
+      summary: Get delivery status by notification ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Notification status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SendResult" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+
+  /api/v1/templates:
+    get:
+      tags: [Templates]
+      summary: List available templates (DB + embedded)
+      parameters:
+        - name: app_id
+          in: query
+          schema: { type: string }
+        - name: channel
+          in: query
+          schema: { $ref: "#/components/schemas/Channel" }
+      responses:
+        "200":
+          description: Template metadata list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+                  templates:
+                    type: array
+                    items: { $ref: "#/components/schemas/TemplateInfo" }
+    post:
+      tags: [Templates]
+      summary: Create or upsert a template (supports multipart/form-data file upload or application/json, max 2 MiB)
+      parameters:
+        - $ref: "#/components/parameters/XAppID"
+        - $ref: "#/components/parameters/XTraceID"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [channel, name]
+              properties:
+                app_id: { type: string, default: shared }
+                channel: { $ref: "#/components/schemas/Channel" }
+                name: { type: string }
+                locale: { type: string, default: en }
+                description: { type: string }
+                subject: { type: string }
+                body_html: { type: string, format: binary }
+                body_text: { type: string, format: binary }
+          application/json:
+            schema: { $ref: "#/components/schemas/TemplateUpsertJSON" }
+      responses:
+        "201":
+          description: Created (version 1)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StoredTemplate" }
+        "200":
+          description: Updated via upsert (version > 1)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StoredTemplate" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "422": { $ref: "#/components/responses/ErrorResponse" }
+
+  /api/v1/templates/{id}:
+    get:
+      tags: [Templates]
+      summary: Get stored template source by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Stored template
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StoredTemplate" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+    put:
+      tags: [Templates]
+      summary: Update stored template by ID (multipart/form-data or application/json)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                description: { type: string }
+                subject: { type: string }
+                body_html: { type: string, format: binary }
+                body_text: { type: string, format: binary }
+          application/json:
+            schema: { $ref: "#/components/schemas/TemplateUpsertJSON" }
+      responses:
+        "200":
+          description: Updated template
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StoredTemplate" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "422": { $ref: "#/components/responses/ErrorResponse" }
+    delete:
+      tags: [Templates]
+      summary: Delete stored template by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+
+  /api/v1/templates/preview:
+    post:
+      tags: [Templates]
+      summary: Render a saved template or inline draft without sending
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                app_id: { type: string }
+                channel: { $ref: "#/components/schemas/Channel" }
+                template: { type: string }
+                locale: { type: string }
+                subject: { type: string }
+                body_html: { type: string }
+                body_text: { type: string }
+                data: { type: object, additionalProperties: true }
+      responses:
+        "200":
+          description: Rendered content
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  subject: { type: string }
+                  body_text: { type: string }
+                  body_html: { type: string }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "422": { $ref: "#/components/responses/ErrorResponse" }
+
+  /api/v1/audit-logs:
+    get:
+      tags: [Audit]
+      summary: Query immutable audit logs
+      parameters:
+        - name: trace_id
+          in: query
+          schema: { type: string }
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: actor_app_id
+          in: query
+          schema: { type: string }
+        - name: resource_type
+          in: query
+          schema: { type: string }
+        - name: resource_id
+          in: query
+          schema: { type: string }
+        - name: outcome
+          in: query
+          schema: { type: string, enum: [success, failure] }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 20, maximum: 100 }
+        - name: offset
+          in: query
+          schema: { type: integer, default: 0 }
+      responses:
+        "200":
+          description: Paginated audit entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+                  audit_logs:
+                    type: array
+                    items: { $ref: "#/components/schemas/AuditEntry" }
+
+  /api/v1/admin/api-keys:
+    post:
+      tags: [Admin API Keys]
+      summary: Register a new per-service API key (Admin key required)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app_id]
+              properties:
+                app_id: { type: string, example: public-landing }
+                name: { type: string, example: Public Contact Form }
+                scopes:
+                  type: array
+                  items: { type: string }
+                rate_limit_rps: { type: number, format: double, example: 5 }
+                rate_limit_burst: { type: integer, example: 10 }
+                expires_at: { type: string, format: date-time }
+      responses:
+        "201":
+          description: Created (plaintext_key returned once)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreateAPIKeyResult" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse" }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
+    get:
+      tags: [Admin API Keys]
+      summary: List registered service API keys (Admin key required)
+      parameters:
+        - name: app_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Masked API key list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+                  api_keys:
+                    type: array
+                    items: { $ref: "#/components/schemas/ServiceKey" }
+
+  /api/v1/admin/api-keys/{id}:
+    get:
+      tags: [Admin API Keys]
+      summary: Get service API key metadata
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: API key metadata
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServiceKey" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+    put:
+      tags: [Admin API Keys]
+      summary: Update service API key name, scopes, rate limits, or expiration
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                scopes:
+                  type: array
+                  items: { type: string }
+                rate_limit_rps: { type: number, format: double }
+                rate_limit_burst: { type: integer }
+                expires_at: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Updated key metadata
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServiceKey" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+    delete:
+      tags: [Admin API Keys]
+      summary: Revoke service API key immediately
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: Revoked }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+
+  /api/v1/admin/api-keys/{id}/rotate:
+    post:
+      tags: [Admin API Keys]
+      summary: Rotate service API key (creates new key and revokes old key)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "201":
+          description: New key created and old key revoked
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreateAPIKeyResult" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+
+components:
+  securitySchemes:
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
+
+  parameters:
+    XAppID:
+      name: X-App-ID
+      in: header
+      schema: { type: string }
+    XTraceID:
+      name: X-Trace-ID
+      in: header
+      schema: { type: string }
+    XRequestID:
+      name: X-Request-ID
+      in: header
+      schema: { type: string }
+    XIdempotencyKey:
+      name: X-Idempotency-Key
+      in: header
+      schema: { type: string }
+
+  responses:
+    ErrorResponse:
+      description: Error response
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              code: { type: string }
+              error: { type: string }
+              request_id: { type: string }
+              trace_id: { type: string }
+
+  schemas:
+    Channel:
+      type: string
+      enum: [email, fcm, sms]
+
+    Status:
+      type: string
+      enum: [queued, sending, sent, failed]
+
+    Recipient:
+      type: object
+      properties:
+        email: { type: string, format: email }
+        name: { type: string }
+        cc: { type: array, items: { type: string, format: email } }
+        bcc: { type: array, items: { type: string, format: email } }
+        reply_to: { type: string, format: email }
+        device_token: { type: string }
+        phone: { type: string }
+
+    NotificationRequest:
+      type: object
+      required: [channel, recipient]
+      properties:
+        idempotency_key: { type: string }
+        app_id: { type: string }
+        trace_id: { type: string }
+        channel: { $ref: "#/components/schemas/Channel" }
+        recipient: { $ref: "#/components/schemas/Recipient" }
+        template: { type: string }
+        locale: { type: string, default: en }
+        data: { type: object, additionalProperties: true }
+        subject: { type: string }
+        body_text: { type: string }
+        body_html: { type: string }
+        from: { type: string, format: email }
+        from_name: { type: string }
+        headers: { type: object, additionalProperties: { type: string } }
+        metadata: { type: object, additionalProperties: { type: string } }
+        async: { type: boolean, default: false }
+        scheduled_at: { type: string, format: date-time }
+
+    SendResult:
+      type: object
+      properties:
+        notification_id: { type: string }
+        channel: { $ref: "#/components/schemas/Channel" }
+        provider: { type: string }
+        provider_message_id: { type: string }
+        status: { $ref: "#/components/schemas/Status" }
+        attempts: { type: integer }
+        error: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    NotificationSummary:
+      type: object
+      properties:
+        notification_id: { type: string }
+        trace_id: { type: string }
+        app_id: { type: string }
+        channel: { $ref: "#/components/schemas/Channel" }
+        recipient_email: { type: string }
+        recipient_phone: { type: string }
+        template: { type: string }
+        subject: { type: string }
+        status: { $ref: "#/components/schemas/Status" }
+        provider: { type: string }
+        provider_message_id: { type: string }
+        attempts: { type: integer }
+        error: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    TemplateInfo:
+      type: object
+      properties:
+        id: { type: string }
+        app_id: { type: string }
+        channel: { $ref: "#/components/schemas/Channel" }
+        name: { type: string }
+        locale: { type: string }
+        description: { type: string }
+        version: { type: integer }
+        has_html: { type: boolean }
+        has_text: { type: boolean }
+        source: { type: string, enum: [database, embedded, external] }
+
+    TemplateUpsertJSON:
+      type: object
+      properties:
+        app_id: { type: string }
+        channel: { $ref: "#/components/schemas/Channel" }
+        name: { type: string }
+        locale: { type: string, default: en }
+        description: { type: string }
+        subject: { type: string }
+        body_html: { type: string }
+        body_html_base64: { type: string, format: byte }
+        body_text: { type: string }
+        body_text_base64: { type: string, format: byte }
+
+    StoredTemplate:
+      type: object
+      properties:
+        id: { type: string }
+        app_id: { type: string }
+        channel: { $ref: "#/components/schemas/Channel" }
+        name: { type: string }
+        locale: { type: string }
+        description: { type: string }
+        subject: { type: string }
+        body_html: { type: string }
+        body_text: { type: string }
+        version: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    AuditEntry:
+      type: object
+      properties:
+        id: { type: string }
+        request_id: { type: string }
+        trace_id: { type: string }
+        actor_app_id: { type: string }
+        actor_key_hash: { type: string }
+        actor_ip: { type: string }
+        action: { type: string }
+        resource_type: { type: string }
+        resource_id: { type: string }
+        outcome: { type: string, enum: [success, failure] }
+        status_code: { type: integer }
+        error: { type: string }
+        details: { type: object, additionalProperties: true }
+        created_at: { type: string, format: date-time }
+
+    ServiceKey:
+      type: object
+      properties:
+        id: { type: string }
+        app_id: { type: string }
+        name: { type: string }
+        key_prefix: { type: string }
+        scopes: { type: array, items: { type: string } }
+        rate_limit_rps: { type: number, format: double }
+        rate_limit_burst: { type: integer }
+        expires_at: { type: string, format: date-time }
+        revoked_at: { type: string, format: date-time }
+        last_used_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    CreateAPIKeyResult:
+      type: object
+      properties:
+        key: { $ref: "#/components/schemas/ServiceKey" }
+        plaintext_key: { type: string }
