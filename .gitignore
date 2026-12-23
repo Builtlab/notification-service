@@ -22,3 +22,6 @@ coverage.html
 .idea/
 .vscode/
 *.swp
+
+# Local plans
+plans/
