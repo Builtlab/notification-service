@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+// QuotaLimiter is the common interface implemented by both in-memory Limiter and RedisLimiter.
+type QuotaLimiter interface {
+	AllowCtx(ctx context.Context, key string) Decision
+	AllowWithQuotaCtx(ctx context.Context, key string, rps float64, burst int) Decision
+	Wait(ctx context.Context, key string) error
+}
+
 // Decision reports the outcome of a rate limit check for a key.
 type Decision struct {
 	Allowed    bool
@@ -52,10 +59,41 @@ func New(rps float64, burst int) *Limiter {
 	}
 }
 
-// Allow checks and consumes 1 token for key immediately without blocking.
+// AllowCtx implements QuotaLimiter using the limiter's default quota.
+func (l *Limiter) AllowCtx(_ context.Context, key string) Decision {
+	return l.Allow(key)
+}
+
+// AllowWithQuotaCtx implements QuotaLimiter with a custom per-service quota.
+func (l *Limiter) AllowWithQuotaCtx(_ context.Context, key string, rps float64, burst int) Decision {
+	return l.AllowWithQuota(key, rps, burst)
+}
+
+// Allow checks and consumes 1 token for key immediately using the limiter's default quota.
 func (l *Limiter) Allow(key string) Decision {
-	if l == nil || l.rps <= 0 {
+	if l == nil {
 		return Decision{Allowed: true}
+	}
+	return l.AllowWithQuota(key, l.rps, int(l.burst))
+}
+
+// AllowWithQuota checks and consumes 1 token for key using a custom per-service rps/burst quota.
+// If rps <= 0, it falls back to the limiter's default rps/burst.
+func (l *Limiter) AllowWithQuota(key string, rps float64, burst int) Decision {
+	if l == nil {
+		return Decision{Allowed: true}
+	}
+	effRPS := rps
+	effBurst := float64(burst)
+	if effRPS <= 0 {
+		effRPS = l.rps
+		effBurst = l.burst
+	}
+	if effRPS <= 0 {
+		return Decision{Allowed: true}
+	}
+	if effBurst < 1 {
+		effBurst = math.Max(1, math.Ceil(effRPS))
 	}
 
 	now := l.nowFn()
@@ -64,19 +102,22 @@ func (l *Limiter) Allow(key string) Decision {
 
 	l.trimIdleLocked(now)
 
-	b := l.getOrCreateLocked(key, now)
+	b := l.getOrCreateLocked(key, now, effBurst)
 	elapsed := now.Sub(b.lastFill).Seconds()
 	if elapsed > 0 {
-		b.tokens = math.Min(l.burst, b.tokens+elapsed*l.rps)
+		b.tokens = math.Min(effBurst, b.tokens+elapsed*effRPS)
 		b.lastFill = now
+	}
+	if b.tokens > effBurst {
+		b.tokens = effBurst
 	}
 	b.lastSeen = now
 
-	limit := int(l.burst)
+	limit := int(effBurst)
 	if b.tokens >= 1.0 {
 		b.tokens -= 1.0
 		remaining := int(math.Floor(b.tokens))
-		resetSec := (l.burst - b.tokens) / l.rps
+		resetSec := (effBurst - b.tokens) / effRPS
 		return Decision{
 			Allowed:   true,
 			Limit:     limit,
@@ -86,7 +127,7 @@ func (l *Limiter) Allow(key string) Decision {
 	}
 
 	deficit := 1.0 - b.tokens
-	wait := time.Duration(math.Ceil((deficit / l.rps) * float64(time.Second)))
+	wait := time.Duration(math.Ceil((deficit / effRPS) * float64(time.Second)))
 	if wait < time.Millisecond {
 		wait = time.Millisecond
 	}
@@ -121,12 +162,12 @@ func (l *Limiter) Wait(ctx context.Context, key string) error {
 	}
 }
 
-func (l *Limiter) getOrCreateLocked(key string, now time.Time) *bucket {
+func (l *Limiter) getOrCreateLocked(key string, now time.Time, initialBurst float64) *bucket {
 	if b, ok := l.buckets[key]; ok {
 		return b
 	}
 	b := &bucket{
-		tokens:   l.burst,
+		tokens:   initialBurst,
 		lastFill: now,
 		lastSeen: now,
 	}

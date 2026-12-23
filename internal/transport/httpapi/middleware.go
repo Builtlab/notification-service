@@ -18,11 +18,26 @@ import (
 type ctxKey string
 
 const (
-	requestIDKey    ctxKey = "request_id"
-	traceIDKey      ctxKey = "trace_id"
-	actorKeyHashKey ctxKey = "actor_key_hash"
-	authAppIDKey    ctxKey = "auth_app_id"
+	requestIDKey        ctxKey = "request_id"
+	traceIDKey          ctxKey = "trace_id"
+	actorKeyHashKey     ctxKey = "actor_key_hash"
+	authAppIDKey        ctxKey = "auth_app_id"
+	serviceRateLimitKey ctxKey = "service_rate_limit"
 )
+
+// ServiceRateLimit holds optional per-service RPS/burst overrides from a DB-backed ServiceKey.
+type ServiceRateLimit struct {
+	RPS   float64
+	Burst int
+}
+
+// ServiceRateLimitFromContext returns custom rate limit overrides for the authenticated service, if any.
+func ServiceRateLimitFromContext(ctx context.Context) (ServiceRateLimit, bool) {
+	if v, ok := ctx.Value(serviceRateLimitKey).(ServiceRateLimit); ok {
+		return v, true
+	}
+	return ServiceRateLimit{}, false
+}
 
 // AuthenticatedAppIDFromContext returns the app_id cryptographically bound to a DB-backed service API key.
 // Empty when authenticated via a static/admin API key.
@@ -191,7 +206,10 @@ func apiKeyAuthMiddleware(apiKeys, adminKeys []string, keyManager *apikey.Manage
 			isAdminKey := matchesAnyKey(provided, adminKeys)
 			isStaticKey := isAdminKey || matchesAnyKey(provided, apiKeys)
 
-			var boundAppID string
+			var (
+				boundAppID  string
+				customLimit *ServiceRateLimit
+			)
 			if !isStaticKey && keyManager != nil {
 				if svcKey, ok := keyManager.Verify(r.Context(), provided); ok {
 					if isAdminRoute {
@@ -199,6 +217,16 @@ func apiKeyAuthMiddleware(apiKeys, adminKeys []string, keyManager *apikey.Manage
 						return
 					}
 					boundAppID = svcKey.AppID
+					if svcKey.RateLimitRPS != nil && *svcKey.RateLimitRPS > 0 {
+						burst := 0
+						if svcKey.RateLimitBurst != nil {
+							burst = *svcKey.RateLimitBurst
+						}
+						customLimit = &ServiceRateLimit{
+							RPS:   *svcKey.RateLimitRPS,
+							Burst: burst,
+						}
+					}
 				}
 			}
 
@@ -221,6 +249,9 @@ func apiKeyAuthMiddleware(apiKeys, adminKeys []string, keyManager *apikey.Manage
 			ctx := context.WithValue(r.Context(), actorKeyHashKey, keyHash)
 			if boundAppID != "" {
 				ctx = context.WithValue(ctx, authAppIDKey, boundAppID)
+			}
+			if customLimit != nil {
+				ctx = context.WithValue(ctx, serviceRateLimitKey, *customLimit)
 			}
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

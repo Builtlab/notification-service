@@ -22,17 +22,19 @@ var DefaultScopes = []string{"notifications:send", "templates:read", "templates:
 
 // ServiceKey represents a per-service API key record (never contains the plaintext secret).
 type ServiceKey struct {
-	ID         string     `json:"id"`
-	AppID      string     `json:"app_id"`
-	Name       string     `json:"name,omitempty"`
-	KeyPrefix  string     `json:"key_prefix"`
-	KeyHash    string     `json:"-"` // never serialize hash
-	Scopes     []string   `json:"scopes"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
-	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
-	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
-	UpdatedAt  time.Time  `json:"updated_at"`
+	ID             string     `json:"id"`
+	AppID          string     `json:"app_id"`
+	Name           string     `json:"name,omitempty"`
+	KeyPrefix      string     `json:"key_prefix"`
+	KeyHash        string     `json:"-"` // never serialize hash
+	Scopes         []string   `json:"scopes"`
+	RateLimitRPS   *float64   `json:"rate_limit_rps,omitempty"`
+	RateLimitBurst *int       `json:"rate_limit_burst,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
+	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 // IsActive reports whether the key is neither revoked nor expired.
@@ -48,17 +50,21 @@ func (k ServiceKey) IsActive(now time.Time) bool {
 
 // CreateInput defines parameters for registering a new service API key.
 type CreateInput struct {
-	AppID     string     `json:"app_id"`
-	Name      string     `json:"name,omitempty"`
-	Scopes    []string   `json:"scopes,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	AppID          string     `json:"app_id"`
+	Name           string     `json:"name,omitempty"`
+	Scopes         []string   `json:"scopes,omitempty"`
+	RateLimitRPS   *float64   `json:"rate_limit_rps,omitempty"`
+	RateLimitBurst *int       `json:"rate_limit_burst,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 }
 
 // UpdateInput defines mutable metadata for an existing service API key.
 type UpdateInput struct {
-	Name      string     `json:"name,omitempty"`
-	Scopes    []string   `json:"scopes,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Name           string     `json:"name,omitempty"`
+	Scopes         []string   `json:"scopes,omitempty"`
+	RateLimitRPS   *float64   `json:"rate_limit_rps,omitempty"`
+	RateLimitBurst *int       `json:"rate_limit_burst,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 }
 
 // CreateResult returns the persisted ServiceKey alongside the one-time PlaintextKey.
@@ -85,11 +91,12 @@ type cacheEntry struct {
 
 // Manager handles key generation, SHA-256 hashing, verification caching, rotation, and revocation.
 type Manager struct {
-	store    Store
-	cacheTTL time.Duration
+	store       Store
+	cacheTTL    time.Duration
+	sharedCache Cache
 
 	mu    sync.RWMutex
-	cache map[string]cacheEntry // keyHash -> cacheEntry
+	cache map[string]cacheEntry // local fallback cache: keyHash -> cacheEntry
 }
 
 // NewManager creates an API key Manager backed by store.
@@ -104,26 +111,38 @@ func NewManager(store Store) *Manager {
 	}
 }
 
+// SetCache attaches an external shared cache (e.g. RedisCache) for multi-replica invalidation.
+func (m *Manager) SetCache(c Cache) {
+	m.mu.Lock()
+	m.sharedCache = c
+	m.mu.Unlock()
+}
+
 // Create registers a new API key bound to in.AppID and returns the plaintext key once.
 func (m *Manager) Create(ctx context.Context, in CreateInput) (CreateResult, error) {
 	appID := strings.TrimSpace(in.AppID)
 	if appID == "" {
 		return CreateResult{}, fmt.Errorf("%w: app_id is required", ErrInvalidKey)
 	}
+	if err := validateRateLimit(in.RateLimitRPS, in.RateLimitBurst); err != nil {
+		return CreateResult{}, err
+	}
 	scopes := normalizeScopes(in.Scopes)
 
 	plaintext, prefix, hash := generateKey()
 	now := time.Now().UTC()
 	rec := ServiceKey{
-		ID:        newKeyID(),
-		AppID:     appID,
-		Name:      strings.TrimSpace(in.Name),
-		KeyPrefix: prefix,
-		KeyHash:   hash,
-		Scopes:    scopes,
-		ExpiresAt: in.ExpiresAt,
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:             newKeyID(),
+		AppID:          appID,
+		Name:           strings.TrimSpace(in.Name),
+		KeyPrefix:      prefix,
+		KeyHash:        hash,
+		Scopes:         scopes,
+		RateLimitRPS:   in.RateLimitRPS,
+		RateLimitBurst: in.RateLimitBurst,
+		ExpiresAt:      in.ExpiresAt,
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 
 	saved, err := m.store.Create(ctx, rec)
@@ -150,8 +169,11 @@ func (m *Manager) List(ctx context.Context, appID string) ([]ServiceKey, error) 
 	return m.store.List(ctx, strings.TrimSpace(appID))
 }
 
-// Update modifies a key's name, scopes, or expiration and invalidates its cache entry.
+// Update modifies a key's name, scopes, rate limits, or expiration and invalidates its cache entry.
 func (m *Manager) Update(ctx context.Context, id string, in UpdateInput) (ServiceKey, error) {
+	if err := validateRateLimit(in.RateLimitRPS, in.RateLimitBurst); err != nil {
+		return ServiceKey{}, err
+	}
 	if len(in.Scopes) > 0 {
 		in.Scopes = normalizeScopes(in.Scopes)
 	}
@@ -159,7 +181,7 @@ func (m *Manager) Update(ctx context.Context, id string, in UpdateInput) (Servic
 	if err != nil {
 		return ServiceKey{}, err
 	}
-	m.evictHash(updated.KeyHash)
+	m.evictHash(ctx, updated.KeyHash)
 	return updated, nil
 }
 
@@ -169,7 +191,7 @@ func (m *Manager) Revoke(ctx context.Context, id string) (ServiceKey, error) {
 	if err != nil {
 		return ServiceKey{}, err
 	}
-	m.evictHash(revoked.KeyHash)
+	m.evictHash(ctx, revoked.KeyHash)
 	return revoked, nil
 }
 
@@ -181,10 +203,12 @@ func (m *Manager) Rotate(ctx context.Context, id string) (CreateResult, error) {
 	}
 
 	created, err := m.Create(ctx, CreateInput{
-		AppID:     oldKey.AppID,
-		Name:      oldKey.Name,
-		Scopes:    oldKey.Scopes,
-		ExpiresAt: oldKey.ExpiresAt,
+		AppID:          oldKey.AppID,
+		Name:           oldKey.Name,
+		Scopes:         oldKey.Scopes,
+		RateLimitRPS:   oldKey.RateLimitRPS,
+		RateLimitBurst: oldKey.RateLimitBurst,
+		ExpiresAt:      oldKey.ExpiresAt,
 	})
 	if err != nil {
 		return CreateResult{}, err
@@ -207,10 +231,20 @@ func (m *Manager) Verify(ctx context.Context, rawKey string) (ServiceKey, bool) 
 	now := time.Now().UTC()
 
 	m.mu.RLock()
-	entry, ok := m.cache[hash]
+	shared := m.sharedCache
 	m.mu.RUnlock()
-	if ok && now.Before(entry.expiresAt) {
-		return entry.key, entry.key.IsActive(now)
+
+	if shared != nil {
+		if cached, ok := shared.Get(ctx, hash); ok {
+			return cached, cached.IsActive(now)
+		}
+	} else {
+		m.mu.RLock()
+		entry, ok := m.cache[hash]
+		m.mu.RUnlock()
+		if ok && now.Before(entry.expiresAt) {
+			return entry.key, entry.key.IsActive(now)
+		}
 	}
 
 	k, found, err := m.store.FindByHash(ctx, hash)
@@ -218,9 +252,13 @@ func (m *Manager) Verify(ctx context.Context, rawKey string) (ServiceKey, bool) 
 		return ServiceKey{}, false
 	}
 
-	m.mu.Lock()
-	m.cache[hash] = cacheEntry{key: k, expiresAt: now.Add(m.cacheTTL)}
-	m.mu.Unlock()
+	if shared != nil {
+		shared.Set(ctx, hash, k, m.cacheTTL)
+	} else {
+		m.mu.Lock()
+		m.cache[hash] = cacheEntry{key: k, expiresAt: now.Add(m.cacheTTL)}
+		m.mu.Unlock()
+	}
 
 	if !k.IsActive(now) {
 		return ServiceKey{}, false
@@ -236,13 +274,17 @@ func (m *Manager) Verify(ctx context.Context, rawKey string) (ServiceKey, bool) 
 	return k, true
 }
 
-func (m *Manager) evictHash(hash string) {
+func (m *Manager) evictHash(ctx context.Context, hash string) {
 	if hash == "" {
 		return
 	}
 	m.mu.Lock()
+	shared := m.sharedCache
 	delete(m.cache, hash)
 	m.mu.Unlock()
+	if shared != nil {
+		shared.Delete(ctx, hash)
+	}
 }
 
 // HashKey computes the full SHA-256 hex digest of a raw API key.
@@ -265,6 +307,16 @@ func newKeyID() string {
 	b := make([]byte, 10)
 	_, _ = rand.Read(b)
 	return "key_" + hex.EncodeToString(b)
+}
+
+func validateRateLimit(rps *float64, burst *int) error {
+	if rps != nil && *rps < 0 {
+		return fmt.Errorf("%w: rate_limit_rps must be >= 0", ErrInvalidKey)
+	}
+	if burst != nil && *burst < 0 {
+		return fmt.Errorf("%w: rate_limit_burst must be >= 0", ErrInvalidKey)
+	}
+	return nil
 }
 
 func normalizeScopes(scopes []string) []string {
@@ -357,6 +409,12 @@ func (s *MemoryStore) Update(_ context.Context, id string, in UpdateInput) (Serv
 	}
 	if len(in.Scopes) > 0 {
 		k.Scopes = in.Scopes
+	}
+	if in.RateLimitRPS != nil {
+		k.RateLimitRPS = in.RateLimitRPS
+	}
+	if in.RateLimitBurst != nil {
+		k.RateLimitBurst = in.RateLimitBurst
 	}
 	if in.ExpiresAt != nil {
 		k.ExpiresAt = in.ExpiresAt

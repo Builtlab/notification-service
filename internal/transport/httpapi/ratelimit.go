@@ -12,14 +12,14 @@ import (
 	"github.com/QuDaMyker/notification-service/internal/ratelimit"
 )
 
-// WithRateLimiter attaches an inbound per-caller HTTP rate limiter to the server.
-func WithRateLimiter(l *ratelimit.Limiter) ServerOption {
+// WithRateLimiter attaches an inbound per-caller HTTP rate limiter (in-memory or Redis) to the server.
+func WithRateLimiter(l ratelimit.QuotaLimiter) ServerOption {
 	return func(o *serverOptions) {
 		o.rateLimiter = l
 	}
 }
 
-func rateLimitMiddleware(limiter *ratelimit.Limiter) func(http.Handler) http.Handler {
+func rateLimitMiddleware(limiter ratelimit.QuotaLimiter) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		if limiter == nil {
 			return next
@@ -31,7 +31,12 @@ func rateLimitMiddleware(limiter *ratelimit.Limiter) func(http.Handler) http.Han
 			}
 
 			key := callerRateLimitKey(r)
-			dec := limiter.Allow(key)
+			var dec ratelimit.Decision
+			if override, ok := ServiceRateLimitFromContext(r.Context()); ok {
+				dec = limiter.AllowWithQuotaCtx(r.Context(), key, override.RPS, override.Burst)
+			} else {
+				dec = limiter.AllowCtx(r.Context(), key)
+			}
 
 			if dec.Limit > 0 {
 				w.Header().Set("X-RateLimit-Limit", strconv.Itoa(dec.Limit))
@@ -57,6 +62,9 @@ func rateLimitMiddleware(limiter *ratelimit.Limiter) func(http.Handler) http.Han
 // callerRateLimitKey isolates rate limit buckets per calling service (X-App-ID -> API Key hash -> IP)
 // so a burst from one service cannot starve another service.
 func callerRateLimitKey(r *http.Request) string {
+	if boundApp := AuthenticatedAppIDFromContext(r.Context()); boundApp != "" {
+		return "app:" + boundApp
+	}
 	if appID := strings.TrimSpace(r.Header.Get("X-App-ID")); appID != "" {
 		return "app:" + appID
 	}

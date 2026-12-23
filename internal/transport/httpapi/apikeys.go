@@ -15,7 +15,7 @@ type ServerOption func(*serverOptions)
 type serverOptions struct {
 	keyManager  *apikey.Manager
 	adminKeys   []string
-	rateLimiter *ratelimit.Limiter
+	rateLimiter ratelimit.QuotaLimiter
 }
 
 // WithAPIKeyManager enables per-service API key management and verification.
