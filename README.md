@@ -76,6 +76,10 @@ CLOUDFLARE_API_TOKEN=your-cloudflare-api-token
 
 ## API Endpoints
 
+Full API Contract & OpenAPI 3.1 Spec:
+- Markdown Contract: [`docs/api-contract.md`](docs/api-contract.md)
+- OpenAPI 3.1 Spec: [`api/openapi.yaml`](api/openapi.yaml)
+
 All `/api/v1/*` routes require `X-API-Key: <key>` or `Authorization: Bearer <key>` (when `API_KEYS` is configured).
 
 | Method | Path | Description |
