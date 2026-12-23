@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"bytes"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -8,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuDaMyker/notification-service/internal/apikey"
 	"github.com/QuDaMyker/notification-service/internal/channel"
 	emailprovider "github.com/QuDaMyker/notification-service/internal/provider/email"
 	"github.com/QuDaMyker/notification-service/internal/ratelimit"
@@ -74,5 +77,60 @@ func TestHTTPAPI_RateLimitPerAppAndHeaders(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("healthz %d = %d, want 200", i, rec.Code)
 		}
+	}
+}
+
+func TestHTTPAPI_PerServiceDynamicRateLimit(t *testing.T) {
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := channel.NewRegistry()
+	reg.Register(emailprovider.NewLogSender(discardLog, "no-reply@test.local"))
+
+	eng, err := template.NewEngine("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp := service.NewDispatcher(reg, eng, nil, service.NewMemoryStore(time.Minute), service.RetryPolicy{MaxAttempts: 1}, discardLog)
+	keyMgr := apikey.NewManager(apikey.NewMemoryStore())
+
+	// Global default is 50 rps / 100 burst.
+	srv := NewServer(disp, nil, []string{"admin-key"}, discardLog,
+		WithAPIKeyManager(keyMgr, []string{"admin-key"}),
+		WithRateLimiter(ratelimit.New(50, 100)),
+	)
+
+	// Register a public service key with a tight quota: 1 rps / 2 burst.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/api-keys", bytes.NewBufferString(`{
+		"app_id": "public-landing",
+		"name": "Public Contact Form",
+		"rate_limit_rps": 1,
+		"rate_limit_burst": 2
+	}`))
+	req.Header.Set("X-API-Key", "admin-key")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create public key = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var pubKey apikey.CreateResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &pubKey)
+
+	// 1st & 2nd requests succeed with X-RateLimit-Limit: 2.
+	for i := 1; i <= 2; i++ {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/channels", nil)
+		r.Header.Set("X-API-Key", pubKey.PlaintextKey)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || w.Header().Get("X-RateLimit-Limit") != "2" {
+			t.Fatalf("public req %d: code=%d limit=%q", i, w.Code, w.Header().Get("X-RateLimit-Limit"))
+		}
+	}
+
+	// 3rd request for public-landing must hit 429 even though global burst is 100.
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/channels", nil)
+	r.Header.Set("X-API-Key", pubKey.PlaintextKey)
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, r)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("3rd public request = %d, want 429", w.Code)
 	}
 }

@@ -26,13 +26,16 @@ func (s *APIKeyStore) Create(ctx context.Context, k apikey.ServiceKey) (apikey.S
 	const q = `
 		INSERT INTO service_api_keys (
 			id, app_id, name, key_prefix, key_hash, scopes,
+			rate_limit_rps, rate_limit_burst,
 			expires_at, revoked_at, last_used_at, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id, app_id, name, key_prefix, key_hash, scopes,
+		          rate_limit_rps, rate_limit_burst,
 		          expires_at, revoked_at, last_used_at, created_at, updated_at
 	`
 	return scanAPIKey(s.pool.QueryRow(ctx, q,
 		k.ID, k.AppID, k.Name, k.KeyPrefix, k.KeyHash, k.Scopes,
+		k.RateLimitRPS, k.RateLimitBurst,
 		k.ExpiresAt, k.RevokedAt, k.LastUsedAt, k.CreatedAt, k.UpdatedAt,
 	))
 }
@@ -40,6 +43,7 @@ func (s *APIKeyStore) Create(ctx context.Context, k apikey.ServiceKey) (apikey.S
 func (s *APIKeyStore) FindByHash(ctx context.Context, keyHash string) (apikey.ServiceKey, bool, error) {
 	const q = `
 		SELECT id, app_id, name, key_prefix, key_hash, scopes,
+		       rate_limit_rps, rate_limit_burst,
 		       expires_at, revoked_at, last_used_at, created_at, updated_at
 		FROM service_api_keys
 		WHERE key_hash = $1
@@ -57,6 +61,7 @@ func (s *APIKeyStore) FindByHash(ctx context.Context, keyHash string) (apikey.Se
 func (s *APIKeyStore) GetByID(ctx context.Context, id string) (apikey.ServiceKey, bool, error) {
 	const q = `
 		SELECT id, app_id, name, key_prefix, key_hash, scopes,
+		       rate_limit_rps, rate_limit_burst,
 		       expires_at, revoked_at, last_used_at, created_at, updated_at
 		FROM service_api_keys
 		WHERE id = $1
@@ -79,6 +84,7 @@ func (s *APIKeyStore) List(ctx context.Context, appID string) ([]apikey.ServiceK
 	if strings.TrimSpace(appID) != "" {
 		rows, err = s.pool.Query(ctx, `
 			SELECT id, app_id, name, key_prefix, key_hash, scopes,
+			       rate_limit_rps, rate_limit_burst,
 			       expires_at, revoked_at, last_used_at, created_at, updated_at
 			FROM service_api_keys
 			WHERE app_id = $1
@@ -87,6 +93,7 @@ func (s *APIKeyStore) List(ctx context.Context, appID string) ([]apikey.ServiceK
 	} else {
 		rows, err = s.pool.Query(ctx, `
 			SELECT id, app_id, name, key_prefix, key_hash, scopes,
+			       rate_limit_rps, rate_limit_burst,
 			       expires_at, revoked_at, last_used_at, created_at, updated_at
 			FROM service_api_keys
 			ORDER BY created_at DESC
@@ -113,17 +120,24 @@ func (s *APIKeyStore) Update(ctx context.Context, id string, in apikey.UpdateInp
 		UPDATE service_api_keys
 		SET name = CASE WHEN $2 <> '' THEN $2 ELSE name END,
 		    scopes = COALESCE($3, scopes),
-		    expires_at = COALESCE($4, expires_at),
-		    updated_at = $5
+		    rate_limit_rps = COALESCE($4, rate_limit_rps),
+		    rate_limit_burst = COALESCE($5, rate_limit_burst),
+		    expires_at = COALESCE($6, expires_at),
+		    updated_at = $7
 		WHERE id = $1
 		RETURNING id, app_id, name, key_prefix, key_hash, scopes,
+		          rate_limit_rps, rate_limit_burst,
 		          expires_at, revoked_at, last_used_at, created_at, updated_at
 	`
 	var scopes []string
 	if len(in.Scopes) > 0 {
 		scopes = in.Scopes
 	}
-	k, err := scanAPIKey(s.pool.QueryRow(ctx, q, id, strings.TrimSpace(in.Name), scopes, in.ExpiresAt, time.Now().UTC()))
+	k, err := scanAPIKey(s.pool.QueryRow(ctx, q,
+		id, strings.TrimSpace(in.Name), scopes,
+		in.RateLimitRPS, in.RateLimitBurst,
+		in.ExpiresAt, time.Now().UTC(),
+	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return apikey.ServiceKey{}, apikey.ErrKeyNotFound
 	}
@@ -137,6 +151,7 @@ func (s *APIKeyStore) Revoke(ctx context.Context, id string, at time.Time) (apik
 		    updated_at = $2
 		WHERE id = $1
 		RETURNING id, app_id, name, key_prefix, key_hash, scopes,
+		          rate_limit_rps, rate_limit_burst,
 		          expires_at, revoked_at, last_used_at, created_at, updated_at
 	`
 	k, err := scanAPIKey(s.pool.QueryRow(ctx, q, id, at))
@@ -155,6 +170,7 @@ func scanAPIKey(row pgx.Row) (apikey.ServiceKey, error) {
 	var k apikey.ServiceKey
 	err := row.Scan(
 		&k.ID, &k.AppID, &k.Name, &k.KeyPrefix, &k.KeyHash, &k.Scopes,
+		&k.RateLimitRPS, &k.RateLimitBurst,
 		&k.ExpiresAt, &k.RevokedAt, &k.LastUsedAt, &k.CreatedAt, &k.UpdatedAt,
 	)
 	return k, err

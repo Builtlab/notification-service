@@ -31,7 +31,12 @@ func rateLimitMiddleware(limiter *ratelimit.Limiter) func(http.Handler) http.Han
 			}
 
 			key := callerRateLimitKey(r)
-			dec := limiter.Allow(key)
+			var dec ratelimit.Decision
+			if override, ok := ServiceRateLimitFromContext(r.Context()); ok {
+				dec = limiter.AllowWithQuota(key, override.RPS, override.Burst)
+			} else {
+				dec = limiter.Allow(key)
+			}
 
 			if dec.Limit > 0 {
 				w.Header().Set("X-RateLimit-Limit", strconv.Itoa(dec.Limit))
@@ -57,6 +62,9 @@ func rateLimitMiddleware(limiter *ratelimit.Limiter) func(http.Handler) http.Han
 // callerRateLimitKey isolates rate limit buckets per calling service (X-App-ID -> API Key hash -> IP)
 // so a burst from one service cannot starve another service.
 func callerRateLimitKey(r *http.Request) string {
+	if boundApp := AuthenticatedAppIDFromContext(r.Context()); boundApp != "" {
+		return "app:" + boundApp
+	}
 	if appID := strings.TrimSpace(r.Header.Get("X-App-ID")); appID != "" {
 		return "app:" + appID
 	}
