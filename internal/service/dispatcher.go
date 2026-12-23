@@ -490,6 +490,7 @@ failed:
 func (d *Dispatcher) saveRecord(ctx context.Context, n domain.Notification, subject string, res domain.SendResult) {
 	if err := d.store.Save(ctx, NotificationRecord{
 		Result:         res,
+		TraceID:        n.TraceID,
 		IdempotencyKey: n.IdempotencyKey,
 		AppID:          n.AppID,
 		Recipient:      n.Recipient,

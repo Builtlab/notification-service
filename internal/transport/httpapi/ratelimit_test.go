@@ -26,7 +26,7 @@ func TestHTTPAPI_RateLimitPerAppAndHeaders(t *testing.T) {
 	}
 	disp := service.NewDispatcher(reg, eng, nil, service.NewMemoryStore(time.Minute), service.RetryPolicy{MaxAttempts: 1}, discardLog)
 
-	srv := NewServer(disp, []string{"key-1"}, discardLog, WithRateLimiter(ratelimit.New(1, 2)))
+	srv := NewServer(disp, nil, []string{"key-1"}, discardLog, WithRateLimiter(ratelimit.New(1, 2)))
 
 	// 1st and 2nd request for nutrifit succeed.
 	for i := 1; i <= 2; i++ {

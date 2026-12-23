@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/QuDaMyker/notification-service/internal/audit"
 	"github.com/QuDaMyker/notification-service/internal/domain"
 	"github.com/QuDaMyker/notification-service/internal/template"
 )
@@ -60,13 +61,20 @@ func (s *Server) handleCreateOrUpsertTemplate(w http.ResponseWriter, r *http.Req
 		writeError(w, r, http.StatusBadRequest, "INVALID_TEMPLATE_PAYLOAD", err.Error())
 		return
 	}
-	if t.AppID == "" {
+	if boundApp := AuthenticatedAppIDFromContext(r.Context()); boundApp != "" {
+		t.AppID = boundApp
+	} else if t.AppID == "" {
 		t.AppID = strings.TrimSpace(r.Header.Get("X-App-ID"))
 	}
 
 	saved, err := s.dispatcher.UpsertTemplate(r.Context(), t)
 	if err != nil {
 		status, code := mapDomainError(err)
+		s.recordAudit(r, t.AppID, audit.ActionTemplateUpsert, audit.ResourceTemplate, "", audit.OutcomeFailure, status, err.Error(), map[string]any{
+			"channel": t.Channel,
+			"name":    t.Name,
+			"locale":  t.Locale,
+		})
 		writeError(w, r, status, code, err.Error())
 		return
 	}
@@ -75,6 +83,12 @@ func (s *Server) handleCreateOrUpsertTemplate(w http.ResponseWriter, r *http.Req
 	if saved.Version > 1 {
 		httpStatus = http.StatusOK
 	}
+	s.recordAudit(r, saved.AppID, audit.ActionTemplateUpsert, audit.ResourceTemplate, saved.ID, audit.OutcomeSuccess, httpStatus, "", map[string]any{
+		"channel": saved.Channel,
+		"name":    saved.Name,
+		"locale":  saved.Locale,
+		"version": saved.Version,
+	})
 	writeJSON(w, httpStatus, saved)
 }
 
@@ -111,9 +125,16 @@ func (s *Server) handleUpdateTemplate(w http.ResponseWriter, r *http.Request) {
 	updated, err := s.dispatcher.UpdateTemplate(r.Context(), t)
 	if err != nil {
 		status, code := mapDomainError(err)
+		s.recordAudit(r, t.AppID, audit.ActionTemplateUpdate, audit.ResourceTemplate, id, audit.OutcomeFailure, status, err.Error(), nil)
 		writeError(w, r, status, code, err.Error())
 		return
 	}
+	s.recordAudit(r, updated.AppID, audit.ActionTemplateUpdate, audit.ResourceTemplate, updated.ID, audit.OutcomeSuccess, http.StatusOK, "", map[string]any{
+		"channel": updated.Channel,
+		"name":    updated.Name,
+		"locale":  updated.Locale,
+		"version": updated.Version,
+	})
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -126,9 +147,11 @@ func (s *Server) handleDeleteTemplate(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.dispatcher.DeleteTemplate(r.Context(), id); err != nil {
 		status, code := mapDomainError(err)
+		s.recordAudit(r, "", audit.ActionTemplateDelete, audit.ResourceTemplate, id, audit.OutcomeFailure, status, err.Error(), nil)
 		writeError(w, r, status, code, err.Error())
 		return
 	}
+	s.recordAudit(r, "", audit.ActionTemplateDelete, audit.ResourceTemplate, id, audit.OutcomeSuccess, http.StatusNoContent, "", nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 

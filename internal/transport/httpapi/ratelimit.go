@@ -12,13 +12,6 @@ import (
 	"github.com/QuDaMyker/notification-service/internal/ratelimit"
 )
 
-// ServerOption customizes optional Server behavior.
-type ServerOption func(*serverOptions)
-
-type serverOptions struct {
-	rateLimiter *ratelimit.Limiter
-}
-
 // WithRateLimiter attaches an inbound per-caller HTTP rate limiter to the server.
 func WithRateLimiter(l *ratelimit.Limiter) ServerOption {
 	return func(o *serverOptions) {

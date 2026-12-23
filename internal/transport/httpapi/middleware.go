@@ -6,14 +6,32 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/QuDaMyker/notification-service/internal/apikey"
+	"github.com/QuDaMyker/notification-service/internal/audit"
 )
 
 type ctxKey string
 
-const requestIDKey ctxKey = "request_id"
+const (
+	requestIDKey    ctxKey = "request_id"
+	traceIDKey      ctxKey = "trace_id"
+	actorKeyHashKey ctxKey = "actor_key_hash"
+	authAppIDKey    ctxKey = "auth_app_id"
+)
+
+// AuthenticatedAppIDFromContext returns the app_id cryptographically bound to a DB-backed service API key.
+// Empty when authenticated via a static/admin API key.
+func AuthenticatedAppIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(authAppIDKey).(string); ok {
+		return v
+	}
+	return ""
+}
 
 // RequestIDFromContext returns the request ID stored in ctx, if any.
 func RequestIDFromContext(ctx context.Context) string {
@@ -21,6 +39,56 @@ func RequestIDFromContext(ctx context.Context) string {
 		return v
 	}
 	return ""
+}
+
+// TraceIDFromContext returns the distributed trace ID stored in ctx, if any.
+func TraceIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(traceIDKey).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// ActorKeyHashFromContext returns the hashed API key fingerprint stored in ctx, if any.
+func ActorKeyHashFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(actorKeyHashKey).(string); ok {
+		return v
+	}
+	return ""
+}
+
+func clientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first, _, _ := strings.Cut(xff, ",")
+		if ip := strings.TrimSpace(first); ip != "" {
+			return ip
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+// extractTraceID resolves a trace ID from X-Trace-ID, W3C traceparent, or generates a 32-hex ID.
+func extractTraceID(r *http.Request) string {
+	if tid := strings.TrimSpace(r.Header.Get("X-Trace-ID")); tid != "" {
+		return tid
+	}
+	// W3C Trace Context: "00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>"
+	if tp := strings.TrimSpace(r.Header.Get("traceparent")); tp != "" {
+		parts := strings.Split(tp, "-")
+		if len(parts) >= 2 && len(parts[1]) == 32 {
+			return parts[1]
+		}
+	}
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 func requestIDMiddleware(next http.Handler) http.Handler {
@@ -31,8 +99,21 @@ func requestIDMiddleware(next http.Handler) http.Handler {
 			_, _ = rand.Read(b)
 			reqID = "req_" + hex.EncodeToString(b)
 		}
+		traceID := extractTraceID(r)
+
 		w.Header().Set("X-Request-ID", reqID)
+		w.Header().Set("X-Trace-ID", traceID)
+
+		meta := &audit.RequestMeta{
+			RequestID:  reqID,
+			TraceID:    traceID,
+			ActorAppID: strings.TrimSpace(r.Header.Get("X-App-ID")),
+			ActorIP:    clientIP(r),
+		}
+
 		ctx := context.WithValue(r.Context(), requestIDKey, reqID)
+		ctx = context.WithValue(ctx, traceIDKey, traceID)
+		ctx = audit.WithRequestMeta(ctx, meta)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -59,6 +140,7 @@ func loggingMiddleware(log *slog.Logger) func(http.Handler) http.Handler {
 				"status", rec.status,
 				"duration_ms", time.Since(start).Milliseconds(),
 				"request_id", RequestIDFromContext(r.Context()),
+				"trace_id", TraceIDFromContext(r.Context()),
 			)
 		})
 	}
@@ -73,6 +155,7 @@ func recoverMiddleware(log *slog.Logger) func(http.Handler) http.Handler {
 						"panic", rec,
 						"path", r.URL.Path,
 						"request_id", RequestIDFromContext(r.Context()),
+						"trace_id", TraceIDFromContext(r.Context()),
 					)
 					writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
 				}
@@ -82,9 +165,12 @@ func recoverMiddleware(log *slog.Logger) func(http.Handler) http.Handler {
 	}
 }
 
-func apiKeyAuthMiddleware(apiKeys []string) func(http.Handler) http.Handler {
+func apiKeyAuthMiddleware(apiKeys, adminKeys []string, keyManager *apikey.Manager) func(http.Handler) http.Handler {
+	if len(adminKeys) == 0 {
+		adminKeys = apiKeys
+	}
 	return func(next http.Handler) http.Handler {
-		if len(apiKeys) == 0 {
+		if len(apiKeys) == 0 && len(adminKeys) == 0 && keyManager == nil {
 			return next
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -101,11 +187,42 @@ func apiKeyAuthMiddleware(apiKeys []string) func(http.Handler) http.Handler {
 				}
 			}
 
-			if !matchesAnyKey(provided, apiKeys) {
+			isAdminRoute := strings.HasPrefix(r.URL.Path, "/api/v1/admin/")
+			isAdminKey := matchesAnyKey(provided, adminKeys)
+			isStaticKey := isAdminKey || matchesAnyKey(provided, apiKeys)
+
+			var boundAppID string
+			if !isStaticKey && keyManager != nil {
+				if svcKey, ok := keyManager.Verify(r.Context(), provided); ok {
+					if isAdminRoute {
+						writeError(w, r, http.StatusForbidden, "FORBIDDEN", "admin API key required")
+						return
+					}
+					boundAppID = svcKey.AppID
+				}
+			}
+
+			if isAdminRoute && !isAdminKey {
+				writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid admin API key")
+				return
+			}
+			if !isStaticKey && boundAppID == "" {
 				writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid API key")
 				return
 			}
-			next.ServeHTTP(w, r)
+
+			keyHash := audit.HashAPIKey(provided)
+			if meta := audit.RequestMetaFromContext(r.Context()); meta != nil {
+				meta.SetActorKeyHash(keyHash)
+				if boundAppID != "" {
+					meta.SetActorAppID(boundAppID)
+				}
+			}
+			ctx := context.WithValue(r.Context(), actorKeyHashKey, keyHash)
+			if boundAppID != "" {
+				ctx = context.WithValue(ctx, authAppIDKey, boundAppID)
+			}
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }

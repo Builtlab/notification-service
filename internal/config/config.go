@@ -43,7 +43,8 @@ type HTTPConfig struct {
 }
 
 type AuthConfig struct {
-	APIKeys []string
+	APIKeys      []string
+	AdminAPIKeys []string
 }
 
 type EmailConfig struct {
@@ -107,7 +108,8 @@ func Load() (Config, error) {
 			ShutdownTimeout: getDuration("HTTP_SHUTDOWN_TIMEOUT", 10*time.Second),
 		},
 		Auth: AuthConfig{
-			APIKeys: getCSV("API_KEYS"),
+			APIKeys:      getCSV("API_KEYS"),
+			AdminAPIKeys: getCSV("ADMIN_API_KEYS"),
 		},
 		Database: DatabaseConfig{
 			URL:         getEnv("DATABASE_URL", ""),
