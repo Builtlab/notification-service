@@ -65,6 +65,7 @@ type Notification struct {
 	Headers        map[string]string `json:"headers,omitempty"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 	Async          bool              `json:"async,omitempty"`
+	ScheduledAt    *time.Time        `json:"scheduled_at,omitempty"`
 	CreatedAt      time.Time         `json:"created_at,omitempty"`
 }
 

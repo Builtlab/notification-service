@@ -62,6 +62,11 @@ func (s *Store) Close() {
 	}
 }
 
+// Pool exposes the underlying pgxpool.Pool so River can share the same database connection pool.
+func (s *Store) Pool() *pgxpool.Pool {
+	return s.pool
+}
+
 // Ping verifies PostgreSQL connectivity.
 func (s *Store) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)
