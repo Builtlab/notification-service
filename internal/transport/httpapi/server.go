@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/QuDaMyker/notification-service/internal/audit"
 	"github.com/QuDaMyker/notification-service/internal/domain"
 	"github.com/QuDaMyker/notification-service/internal/service"
 )
@@ -21,17 +22,22 @@ const (
 // Server exposes the HTTP REST API for notification-service.
 type Server struct {
 	dispatcher *service.Dispatcher
+	auditLog   *audit.Logger
 	log        *slog.Logger
 	handler    http.Handler
 }
 
 // NewServer creates an HTTP handler with routes and middleware configured.
-func NewServer(dispatcher *service.Dispatcher, apiKeys []string, log *slog.Logger) *Server {
+func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys []string, log *slog.Logger) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
+	if auditLog == nil {
+		auditLog = audit.NewLogger(nil, log)
+	}
 	s := &Server{
 		dispatcher: dispatcher,
+		auditLog:   auditLog,
 		log:        log,
 	}
 
@@ -49,10 +55,12 @@ func NewServer(dispatcher *service.Dispatcher, apiKeys []string, log *slog.Logge
 	mux.HandleFunc("DELETE /api/v1/templates/{id}", s.handleDeleteTemplate)
 	mux.HandleFunc("POST /api/v1/templates/preview", s.handlePreviewTemplate)
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
+	mux.HandleFunc("GET /api/v1/audit-logs", s.handleListAuditLogs)
 
-	// Compose middleware chain: requestID -> recover -> logging -> auth -> mux.
+	// Compose middleware chain: requestID -> recover -> logging -> audit -> auth -> mux.
 	var h http.Handler = mux
 	h = apiKeyAuthMiddleware(apiKeys)(h)
+	h = s.auditRequestMiddleware(h)
 	h = loggingMiddleware(log)(h)
 	h = recoverMiddleware(log)(h)
 	h = requestIDMiddleware(h)
@@ -93,10 +101,21 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	if n.AppID == "" {
 		n.AppID = strings.TrimSpace(r.Header.Get("X-App-ID"))
 	}
+	if n.TraceID == "" {
+		n.TraceID = TraceIDFromContext(r.Context())
+	}
+	if meta := audit.RequestMetaFromContext(r.Context()); meta != nil {
+		meta.SetActorAppID(n.AppID)
+	}
 
 	res, err := s.dispatcher.Send(r.Context(), n)
 	if err != nil {
 		status, code := mapDomainError(err)
+		s.recordAudit(r, n.AppID, audit.ActionNotificationSend, audit.ResourceNotification, res.NotificationID, audit.OutcomeFailure, status, err.Error(), map[string]any{
+			"channel":  n.Channel,
+			"template": n.Template,
+			"async":    n.Async,
+		})
 		writeError(w, r, status, code, err.Error())
 		return
 	}
@@ -105,6 +124,12 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	if res.Status == domain.StatusQueued {
 		httpStatus = http.StatusAccepted
 	}
+	s.recordAudit(r, n.AppID, audit.ActionNotificationSend, audit.ResourceNotification, res.NotificationID, audit.OutcomeSuccess, httpStatus, "", map[string]any{
+		"channel":  res.Channel,
+		"template": n.Template,
+		"status":   res.Status,
+		"async":    n.Async,
+	})
 	writeJSON(w, httpStatus, res)
 }
 
@@ -128,13 +153,27 @@ func (s *Server) handleSendBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	appID := strings.TrimSpace(r.Header.Get("X-App-ID"))
+	traceID := TraceIDFromContext(r.Context())
 	for i := range req.Notifications {
 		if req.Notifications[i].AppID == "" {
 			req.Notifications[i].AppID = appID
 		}
+		if req.Notifications[i].TraceID == "" {
+			req.Notifications[i].TraceID = traceID
+		}
 	}
 
 	results := s.dispatcher.SendBatch(r.Context(), req.Notifications)
+	failed := 0
+	for _, item := range results {
+		if item.Error != "" {
+			failed++
+		}
+	}
+	s.recordAudit(r, appID, audit.ActionNotificationBatchSend, audit.ResourceNotification, "", audit.OutcomeSuccess, http.StatusOK, "", map[string]any{
+		"count":  len(results),
+		"failed": failed,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count":   len(results),
 		"results": results,
@@ -147,6 +186,7 @@ func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request)
 	offset, _ := strconv.Atoi(q.Get("offset"))
 
 	items, err := s.dispatcher.ListNotifications(r.Context(), service.ListFilter{
+		TraceID: strings.TrimSpace(q.Get("trace_id")),
 		AppID:   strings.TrimSpace(q.Get("app_id")),
 		Channel: domain.Channel(strings.TrimSpace(q.Get("channel"))),
 		Status:  domain.Status(strings.TrimSpace(q.Get("status"))),
@@ -231,5 +271,6 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, msg st
 		"code":       code,
 		"error":      msg,
 		"request_id": RequestIDFromContext(r.Context()),
+		"trace_id":   TraceIDFromContext(r.Context()),
 	})
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuDaMyker/notification-service/internal/audit"
 	"github.com/QuDaMyker/notification-service/internal/channel"
 	"github.com/QuDaMyker/notification-service/internal/domain"
 	emailprovider "github.com/QuDaMyker/notification-service/internal/provider/email"
@@ -44,7 +45,8 @@ func setupTestServer(t *testing.T, apiKeys []string) (*Server, *broker.MemoryBro
 	}
 	t.Cleanup(func() { _ = memBroker.Close() })
 
-	return NewServer(disp, apiKeys, discardLog), memBroker
+	auditLog := audit.NewLogger(audit.NewMemoryStore(), discardLog)
+	return NewServer(disp, auditLog, apiKeys, discardLog), memBroker
 }
 
 func TestHTTPAPI_AuthAndHealth(t *testing.T) {
