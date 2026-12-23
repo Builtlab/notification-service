@@ -86,8 +86,12 @@ All `/api/v1/*` routes require `X-API-Key: <key>` or `Authorization: Bearer <key
 | `POST` | `/api/v1/notifications/batch` | Send up to 100 notifications |
 | `GET` | `/api/v1/notifications` | List notification history (`?app_id=&channel=&status=&limit=&offset=`) |
 | `GET` | `/api/v1/notifications/{id}` | Check delivery status |
-| `GET` | `/api/v1/templates` | List available templates |
-| `POST` | `/api/v1/templates/preview` | Render a template preview without sending |
+| `GET` | `/api/v1/templates` | List available templates (`?app_id=&channel=`) |
+| `POST` | `/api/v1/templates` | Create/upsert template (`multipart/form-data` file upload or `application/json`, up to 2 MiB) |
+| `GET` | `/api/v1/templates/{id}` | Get stored template source by ID |
+| `PUT` | `/api/v1/templates/{id}` | Update stored template by ID (increments version) |
+| `DELETE` | `/api/v1/templates/{id}` | Delete stored template by ID |
+| `POST` | `/api/v1/templates/preview` | Preview a saved template or inline draft without sending |
 | `GET` | `/api/v1/channels` | List registered channels |
 
 ### Example: Send Template Email

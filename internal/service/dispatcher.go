@@ -99,7 +99,7 @@ func (d *Dispatcher) Send(ctx context.Context, n domain.Notification) (domain.Se
 	}
 
 	// Render template eagerly so callers get immediate template errors even in async mode.
-	rendered, err := d.render(n)
+	rendered, err := d.render(ctx, n)
 	if err != nil {
 		return domain.SendResult{}, err
 	}
@@ -139,7 +139,7 @@ func (d *Dispatcher) Process(ctx context.Context, n domain.Notification) error {
 		n.CreatedAt = time.Now().UTC()
 	}
 
-	rendered, err := d.render(n)
+	rendered, err := d.render(ctx, n)
 	if err != nil {
 		now := time.Now().UTC()
 		d.saveRecord(ctx, n, n.Subject, domain.SendResult{
@@ -169,7 +169,7 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context, n domain.Notification, att
 		n.CreatedAt = time.Now().UTC()
 	}
 
-	rendered, err := d.render(n)
+	rendered, err := d.render(ctx, n)
 	if err != nil {
 		d.saveRecord(ctx, n, n.Subject, domain.SendResult{
 			NotificationID: n.ID,
@@ -307,13 +307,38 @@ func (d *Dispatcher) PingStore(ctx context.Context) error {
 }
 
 // ListTemplates exposes available templates from the template engine.
-func (d *Dispatcher) ListTemplates() []template.Info {
-	return d.templates.List()
+func (d *Dispatcher) ListTemplates(ctx context.Context, appID string, ch domain.Channel) ([]template.Info, error) {
+	return d.templates.ListAll(ctx, appID, ch)
 }
 
-// PreviewTemplate renders a template with sample data without sending it.
-func (d *Dispatcher) PreviewTemplate(ch domain.Channel, name string, data map[string]any) (template.RenderedContent, error) {
-	return d.templates.Render(ch, name, data)
+// UpsertTemplate creates or updates a dynamic template by (app_id, channel, name, locale).
+func (d *Dispatcher) UpsertTemplate(ctx context.Context, t template.StoredTemplate) (template.StoredTemplate, error) {
+	return d.templates.Upsert(ctx, t)
+}
+
+// UpdateTemplate updates a dynamic template by ID.
+func (d *Dispatcher) UpdateTemplate(ctx context.Context, t template.StoredTemplate) (template.StoredTemplate, error) {
+	return d.templates.UpdateByID(ctx, t)
+}
+
+// GetTemplate retrieves a dynamic template by ID.
+func (d *Dispatcher) GetTemplate(ctx context.Context, id string) (template.StoredTemplate, error) {
+	return d.templates.GetByID(ctx, id)
+}
+
+// DeleteTemplate removes a dynamic template by ID.
+func (d *Dispatcher) DeleteTemplate(ctx context.Context, id string) error {
+	return d.templates.Delete(ctx, id)
+}
+
+// PreviewTemplate renders a saved template with sample data without sending it.
+func (d *Dispatcher) PreviewTemplate(ctx context.Context, appID string, ch domain.Channel, name, locale string, data map[string]any) (template.RenderedContent, error) {
+	return d.templates.RenderForApp(ctx, appID, ch, name, locale, data)
+}
+
+// PreviewTemplateDraft renders inline draft template content without persisting it.
+func (d *Dispatcher) PreviewTemplateDraft(subject, bodyHTML, bodyText string, data map[string]any) (template.RenderedContent, error) {
+	return template.PreviewSource(subject, bodyHTML, bodyText, data)
 }
 
 // Channels returns all registered delivery channels.
@@ -321,7 +346,7 @@ func (d *Dispatcher) Channels() []domain.Channel {
 	return d.registry.Channels()
 }
 
-func (d *Dispatcher) render(n domain.Notification) (domain.RenderedMessage, error) {
+func (d *Dispatcher) render(ctx context.Context, n domain.Notification) (domain.RenderedMessage, error) {
 	msg := domain.RenderedMessage{
 		NotificationID: n.ID,
 		AppID:          n.AppID,
@@ -337,7 +362,7 @@ func (d *Dispatcher) render(n domain.Notification) (domain.RenderedMessage, erro
 	}
 
 	if strings.TrimSpace(n.Template) != "" {
-		rendered, err := d.templates.Render(n.Channel, n.Template, n.Data)
+		rendered, err := d.templates.RenderForApp(ctx, n.AppID, n.Channel, n.Template, n.Locale, n.Data)
 		if err != nil {
 			return domain.RenderedMessage{}, err
 		}

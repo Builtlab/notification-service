@@ -30,6 +30,7 @@ func setupTestServer(t *testing.T, apiKeys []string) (*Server, *broker.MemoryBro
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
+	eng.SetStore(template.NewMemoryStore())
 
 	memBroker := broker.NewMemoryBroker(2, 16, discardLog)
 	disp := service.NewDispatcher(reg, eng, memBroker, service.NewMemoryStore(time.Minute), service.RetryPolicy{
