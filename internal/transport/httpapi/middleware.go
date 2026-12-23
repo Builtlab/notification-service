@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuDaMyker/notification-service/internal/apikey"
 	"github.com/QuDaMyker/notification-service/internal/audit"
 )
 
@@ -20,7 +21,17 @@ const (
 	requestIDKey    ctxKey = "request_id"
 	traceIDKey      ctxKey = "trace_id"
 	actorKeyHashKey ctxKey = "actor_key_hash"
+	authAppIDKey    ctxKey = "auth_app_id"
 )
+
+// AuthenticatedAppIDFromContext returns the app_id cryptographically bound to a DB-backed service API key.
+// Empty when authenticated via a static/admin API key.
+func AuthenticatedAppIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(authAppIDKey).(string); ok {
+		return v
+	}
+	return ""
+}
 
 // RequestIDFromContext returns the request ID stored in ctx, if any.
 func RequestIDFromContext(ctx context.Context) string {
@@ -154,9 +165,12 @@ func recoverMiddleware(log *slog.Logger) func(http.Handler) http.Handler {
 	}
 }
 
-func apiKeyAuthMiddleware(apiKeys []string) func(http.Handler) http.Handler {
+func apiKeyAuthMiddleware(apiKeys, adminKeys []string, keyManager *apikey.Manager) func(http.Handler) http.Handler {
+	if len(adminKeys) == 0 {
+		adminKeys = apiKeys
+	}
 	return func(next http.Handler) http.Handler {
-		if len(apiKeys) == 0 {
+		if len(apiKeys) == 0 && len(adminKeys) == 0 && keyManager == nil {
 			return next
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +187,26 @@ func apiKeyAuthMiddleware(apiKeys []string) func(http.Handler) http.Handler {
 				}
 			}
 
-			if !matchesAnyKey(provided, apiKeys) {
+			isAdminRoute := strings.HasPrefix(r.URL.Path, "/api/v1/admin/")
+			isAdminKey := matchesAnyKey(provided, adminKeys)
+			isStaticKey := isAdminKey || matchesAnyKey(provided, apiKeys)
+
+			var boundAppID string
+			if !isStaticKey && keyManager != nil {
+				if svcKey, ok := keyManager.Verify(r.Context(), provided); ok {
+					if isAdminRoute {
+						writeError(w, r, http.StatusForbidden, "FORBIDDEN", "admin API key required")
+						return
+					}
+					boundAppID = svcKey.AppID
+				}
+			}
+
+			if isAdminRoute && !isAdminKey {
+				writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid admin API key")
+				return
+			}
+			if !isStaticKey && boundAppID == "" {
 				writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid API key")
 				return
 			}
@@ -181,8 +214,14 @@ func apiKeyAuthMiddleware(apiKeys []string) func(http.Handler) http.Handler {
 			keyHash := audit.HashAPIKey(provided)
 			if meta := audit.RequestMetaFromContext(r.Context()); meta != nil {
 				meta.SetActorKeyHash(keyHash)
+				if boundAppID != "" {
+					meta.SetActorAppID(boundAppID)
+				}
 			}
 			ctx := context.WithValue(r.Context(), actorKeyHashKey, keyHash)
+			if boundAppID != "" {
+				ctx = context.WithValue(ctx, authAppIDKey, boundAppID)
+			}
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

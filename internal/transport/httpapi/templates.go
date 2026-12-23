@@ -61,7 +61,9 @@ func (s *Server) handleCreateOrUpsertTemplate(w http.ResponseWriter, r *http.Req
 		writeError(w, r, http.StatusBadRequest, "INVALID_TEMPLATE_PAYLOAD", err.Error())
 		return
 	}
-	if t.AppID == "" {
+	if boundApp := AuthenticatedAppIDFromContext(r.Context()); boundApp != "" {
+		t.AppID = boundApp
+	} else if t.AppID == "" {
 		t.AppID = strings.TrimSpace(r.Header.Get("X-App-ID"))
 	}
 
