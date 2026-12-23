@@ -20,6 +20,7 @@ type Config struct {
 	SMTP       SMTPConfig
 	Templates  TemplatesConfig
 	Broker     BrokerConfig
+	RateLimit  RateLimitConfig
 }
 
 type DatabaseConfig struct {
@@ -73,13 +74,21 @@ type TemplatesConfig struct {
 }
 
 type BrokerConfig struct {
-	Driver         string // memory (future: rabbitmq | kafka)
+	Driver         string // memory | river (future: kafka | rabbitmq)
 	Concurrency    int
 	BufferSize     int
 	MaxRetries     int
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
 	IdempotencyTTL time.Duration
+}
+
+type RateLimitConfig struct {
+	Enabled       bool
+	RPS           float64
+	Burst         int
+	ProviderRPS   float64
+	ProviderBurst int
 }
 
 // Load loads configuration from environment variables (optionally reading .env first if present).
@@ -137,6 +146,13 @@ func Load() (Config, error) {
 			InitialBackoff: getDuration("RETRY_INITIAL_BACKOFF", 500*time.Millisecond),
 			MaxBackoff:     getDuration("RETRY_MAX_BACKOFF", 10*time.Second),
 			IdempotencyTTL: getDuration("IDEMPOTENCY_TTL", 24*time.Hour),
+		},
+		RateLimit: RateLimitConfig{
+			Enabled:       getBool("RATE_LIMIT_ENABLED", true),
+			RPS:           getFloat("RATE_LIMIT_RPS", 50),
+			Burst:         getInt("RATE_LIMIT_BURST", 100),
+			ProviderRPS:   getFloat("PROVIDER_RATE_LIMIT_RPS", 20),
+			ProviderBurst: getInt("PROVIDER_RATE_LIMIT_BURST", 40),
 		},
 	}
 
@@ -251,6 +267,18 @@ func getDuration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	parsed, err := time.ParseDuration(strings.TrimSpace(v))
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func getFloat(key string, fallback float64) float64 {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 	if err != nil {
 		return fallback
 	}

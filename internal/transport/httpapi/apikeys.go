@@ -6,14 +6,16 @@ import (
 	"strings"
 
 	"github.com/QuDaMyker/notification-service/internal/apikey"
+	"github.com/QuDaMyker/notification-service/internal/ratelimit"
 )
 
 // ServerOption customizes optional Server capabilities.
 type ServerOption func(*serverOptions)
 
 type serverOptions struct {
-	keyManager *apikey.Manager
-	adminKeys  []string
+	keyManager  *apikey.Manager
+	adminKeys   []string
+	rateLimiter *ratelimit.Limiter
 }
 
 // WithAPIKeyManager enables per-service API key management and verification.

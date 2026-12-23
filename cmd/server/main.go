@@ -16,6 +16,7 @@ import (
 	"github.com/QuDaMyker/notification-service/internal/config"
 	"github.com/QuDaMyker/notification-service/internal/logger"
 	emailprovider "github.com/QuDaMyker/notification-service/internal/provider/email"
+	"github.com/QuDaMyker/notification-service/internal/ratelimit"
 	"github.com/QuDaMyker/notification-service/internal/service"
 	"github.com/QuDaMyker/notification-service/internal/storage/postgres"
 	"github.com/QuDaMyker/notification-service/internal/template"
@@ -48,6 +49,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	emailSender = channel.WrapWithRateLimit(emailSender, cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst)
 	registry.Register(emailSender)
 
 	// Future channels can be wired here once credentials are configured:
@@ -131,12 +133,18 @@ func run() error {
 		return fmt.Errorf("start broker: %w", err)
 	}
 
+	serverOpts := []httpapi.ServerOption{
+		httpapi.WithAPIKeyManager(keyManager, cfg.Auth.AdminAPIKeys),
+	}
+	if cfg.RateLimit.Enabled && cfg.RateLimit.RPS > 0 {
+		serverOpts = append(serverOpts, httpapi.WithRateLimiter(ratelimit.New(cfg.RateLimit.RPS, cfg.RateLimit.Burst)))
+	}
 	httpHandler := httpapi.NewServer(
 		dispatcher,
 		auditLog,
 		cfg.Auth.APIKeys,
 		log,
-		httpapi.WithAPIKeyManager(keyManager, cfg.Auth.AdminAPIKeys),
+		serverOpts...,
 	)
 	httpServer := &http.Server{
 		Addr:         cfg.HTTP.Addr,

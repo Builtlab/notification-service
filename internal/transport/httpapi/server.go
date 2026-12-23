@@ -72,9 +72,10 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 	mux.HandleFunc("POST /api/v1/admin/api-keys/{id}/rotate", s.handleRotateAPIKey)
 	mux.HandleFunc("DELETE /api/v1/admin/api-keys/{id}", s.handleRevokeAPIKey)
 
-	// Compose middleware chain: requestID -> recover -> logging -> audit -> auth -> mux.
+	// Compose middleware chain: requestID -> recover -> logging -> audit -> rateLimit -> auth -> mux.
 	var h http.Handler = mux
 	h = apiKeyAuthMiddleware(apiKeys, cfg.adminKeys, cfg.keyManager)(h)
+	h = rateLimitMiddleware(cfg.rateLimiter)(h)
 	h = s.auditRequestMiddleware(h)
 	h = loggingMiddleware(log)(h)
 	h = recoverMiddleware(log)(h)
