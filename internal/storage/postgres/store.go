@@ -194,58 +194,91 @@ func (s *Store) Save(ctx context.Context, rec service.NotificationRecord) error 
 		rec.Result.UpdatedAt,
 	}
 
-	// When called within an HTTP service request that hasn't been audited yet,
-	// persist the notification and its audit log entry atomically in one transaction.
-	if meta := audit.RequestMetaFromContext(ctx); meta != nil && !meta.IsRecorded() {
-		tx, err := s.pool.Begin(ctx)
-		if err != nil {
-			return err
+	// Only write the atomic notification + audit_logs transaction on a FINAL HTTP outcome
+	// (queued for async, or sent/failed for sync) so intermediate "sending" states never
+	// prematurely record outcome=success before provider delivery finishes.
+	if rec.Final {
+		if meta := audit.RequestMetaFromContext(ctx); meta != nil && !meta.IsRecorded() {
+			tx, err := s.pool.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, q, args...); err != nil {
+				_ = tx.Rollback(ctx)
+				return err
+			}
+			reqID, traceID, actorApp, keyHash, ip := meta.Snapshot()
+			if actorApp == "" {
+				actorApp = rec.AppID
+			}
+			if traceID == "" {
+				traceID = rec.TraceID
+			}
+			outcome := audit.OutcomeSuccess
+			statusCode := 200
+			switch rec.Result.Status {
+			case domain.StatusQueued:
+				statusCode = 202
+			case domain.StatusFailed:
+				outcome = audit.OutcomeFailure
+				statusCode = 502
+			}
+			details := map[string]any{
+				"channel":           rec.Result.Channel,
+				"template":          rec.Template,
+				"status":            rec.Result.Status,
+				"provider":          rec.Result.Provider,
+				"attempts":          rec.Result.Attempts,
+				"idempotency_key":   rec.IdempotencyKey,
+				"recipient":         firstRecipientTarget(rec.Recipient),
+				"from":              rec.From,
+				"from_name":         rec.FromName,
+				"idempotent_replay": rec.Result.IdempotentReplay,
+			}
+			if rec.Result.ProviderMessageID != "" {
+				details["provider_message_id"] = rec.Result.ProviderMessageID
+			}
+			if err := insertAuditTx(ctx, tx, audit.Entry{
+				RequestID:    reqID,
+				TraceID:      traceID,
+				ActorAppID:   actorApp,
+				ActorKeyHash: keyHash,
+				ActorIP:      ip,
+				Action:       audit.ActionNotificationSend,
+				ResourceType: audit.ResourceNotification,
+				ResourceID:   rec.Result.NotificationID,
+				Outcome:      outcome,
+				StatusCode:   statusCode,
+				Error:        rec.Result.Error,
+				Details:      details,
+				CreatedAt:    time.Now().UTC(),
+			}); err != nil {
+				_ = tx.Rollback(ctx)
+				return err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return err
+			}
+			meta.MarkRecorded()
+			return nil
 		}
-		if _, err := tx.Exec(ctx, q, args...); err != nil {
-			_ = tx.Rollback(ctx)
-			return err
-		}
-		reqID, traceID, actorApp, keyHash, ip := meta.Snapshot()
-		if actorApp == "" {
-			actorApp = rec.AppID
-		}
-		if traceID == "" {
-			traceID = rec.TraceID
-		}
-		statusCode := 200
-		if rec.Result.Status == domain.StatusQueued {
-			statusCode = 202
-		}
-		if err := insertAuditTx(ctx, tx, audit.Entry{
-			RequestID:    reqID,
-			TraceID:      traceID,
-			ActorAppID:   actorApp,
-			ActorKeyHash: keyHash,
-			ActorIP:      ip,
-			Action:       audit.ActionNotificationSend,
-			ResourceType: audit.ResourceNotification,
-			ResourceID:   rec.Result.NotificationID,
-			Outcome:      audit.OutcomeSuccess,
-			StatusCode:   statusCode,
-			Details: map[string]any{
-				"channel":  rec.Result.Channel,
-				"template": rec.Template,
-				"status":   rec.Result.Status,
-			},
-			CreatedAt: time.Now().UTC(),
-		}); err != nil {
-			_ = tx.Rollback(ctx)
-			return err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return err
-		}
-		meta.MarkRecorded()
-		return nil
 	}
 
 	_, err = s.pool.Exec(ctx, q, args...)
 	return err
+}
+
+func firstRecipientTarget(r domain.Recipient) string {
+	if r.Email != "" {
+		return r.Email
+	}
+	if r.Phone != "" {
+		return r.Phone
+	}
+	if r.DeviceToken != "" {
+		return r.DeviceToken
+	}
+	return ""
 }
 
 // RecordAttempt inserts an audit record for a single provider delivery attempt.

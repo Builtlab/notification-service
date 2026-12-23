@@ -75,6 +75,7 @@ func (d *Dispatcher) Send(ctx context.Context, n domain.Notification) (domain.Se
 	if existing, ok, err := d.store.GetByIdempotencyKey(ctx, n.IdempotencyKey); err != nil {
 		d.log.Warn("idempotency lookup failed", "error", err)
 	} else if ok {
+		existing.IdempotentReplay = true
 		d.log.Info("returning cached idempotent notification result",
 			"notification_id", existing.NotificationID,
 			"idempotency_key", n.IdempotencyKey,
@@ -112,15 +113,16 @@ func (d *Dispatcher) Send(ctx context.Context, n domain.Notification) (domain.Se
 			CreatedAt:      n.CreatedAt,
 			UpdatedAt:      time.Now().UTC(),
 		}
-		d.saveRecord(ctx, n, rendered.Subject, queued)
+		d.saveRecord(ctx, n, rendered.Subject, queued, false)
 
 		if err := d.publisher.Publish(ctx, n); err != nil {
 			queued.Status = domain.StatusFailed
 			queued.Error = err.Error()
 			queued.UpdatedAt = time.Now().UTC()
-			d.saveRecord(ctx, n, rendered.Subject, queued)
+			d.saveRecord(ctx, n, rendered.Subject, queued, true)
 			return queued, err
 		}
+		d.saveRecord(ctx, n, rendered.Subject, queued, true)
 		return queued, nil
 	}
 
@@ -149,7 +151,7 @@ func (d *Dispatcher) Process(ctx context.Context, n domain.Notification) error {
 			Error:          err.Error(),
 			CreatedAt:      n.CreatedAt,
 			UpdatedAt:      now,
-		})
+		}, false)
 		return err
 	}
 
@@ -179,7 +181,7 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context, n domain.Notification, att
 			Error:          err.Error(),
 			CreatedAt:      n.CreatedAt,
 			UpdatedAt:      time.Now().UTC(),
-		})
+		}, false)
 		return err
 	}
 
@@ -196,7 +198,7 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context, n domain.Notification, att
 		Attempts:       attempt,
 		CreatedAt:      n.CreatedAt,
 		UpdatedAt:      time.Now().UTC(),
-	})
+	}, false)
 
 	start := time.Now()
 	res, err := sender.Send(ctx, rendered)
@@ -209,7 +211,7 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context, n domain.Notification, att
 		res.CreatedAt = n.CreatedAt
 		res.UpdatedAt = time.Now().UTC()
 		res.Status = domain.StatusSent
-		d.saveRecord(ctx, n, rendered.Subject, res)
+		d.saveRecord(ctx, n, rendered.Subject, res, false)
 		d.recordAttempt(ctx, DeliveryAttempt{
 			NotificationID: n.ID,
 			AttemptNumber:  attempt,
@@ -253,7 +255,7 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context, n domain.Notification, att
 		Error:          err.Error(),
 		CreatedAt:      n.CreatedAt,
 		UpdatedAt:      time.Now().UTC(),
-	})
+	}, false)
 
 	return err
 }
@@ -400,7 +402,7 @@ func (d *Dispatcher) deliverWithRetry(ctx context.Context, n domain.Notification
 			Attempts:       attempt,
 			CreatedAt:      n.CreatedAt,
 			UpdatedAt:      time.Now().UTC(),
-		})
+		}, false)
 
 		start := time.Now()
 		res, err := sender.Send(ctx, msg)
@@ -413,7 +415,7 @@ func (d *Dispatcher) deliverWithRetry(ctx context.Context, n domain.Notification
 			res.CreatedAt = n.CreatedAt
 			res.UpdatedAt = time.Now().UTC()
 			res.Status = domain.StatusSent
-			d.saveRecord(ctx, n, msg.Subject, res)
+			d.saveRecord(ctx, n, msg.Subject, res, true)
 			d.recordAttempt(ctx, DeliveryAttempt{
 				NotificationID: n.ID,
 				AttemptNumber:  attempt,
@@ -483,20 +485,23 @@ failed:
 		CreatedAt:      n.CreatedAt,
 		UpdatedAt:      time.Now().UTC(),
 	}
-	d.saveRecord(ctx, n, msg.Subject, failedRes)
+	d.saveRecord(ctx, n, msg.Subject, failedRes, true)
 	return failedRes, lastErr
 }
 
-func (d *Dispatcher) saveRecord(ctx context.Context, n domain.Notification, subject string, res domain.SendResult) {
+func (d *Dispatcher) saveRecord(ctx context.Context, n domain.Notification, subject string, res domain.SendResult, final bool) {
 	if err := d.store.Save(ctx, NotificationRecord{
 		Result:         res,
 		TraceID:        n.TraceID,
 		IdempotencyKey: n.IdempotencyKey,
 		AppID:          n.AppID,
+		From:           n.From,
+		FromName:       n.FromName,
 		Recipient:      n.Recipient,
 		Template:       n.Template,
 		Subject:        subject,
 		Metadata:       n.Metadata,
+		Final:          final,
 	}); err != nil {
 		d.log.Warn("failed to persist notification record", "notification_id", res.NotificationID, "error", err)
 	}

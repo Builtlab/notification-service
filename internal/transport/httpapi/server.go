@@ -138,13 +138,26 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.dispatcher.Send(r.Context(), n)
+	details := map[string]any{
+		"channel":           n.Channel,
+		"template":          n.Template,
+		"async":             n.Async,
+		"from":              n.From,
+		"from_name":         n.FromName,
+		"recipient":         recipientTarget(n.Recipient),
+		"idempotency_key":   n.IdempotencyKey,
+		"provider":          res.Provider,
+		"status":            res.Status,
+		"attempts":          res.Attempts,
+		"idempotent_replay": res.IdempotentReplay,
+	}
+	if res.ProviderMessageID != "" {
+		details["provider_message_id"] = res.ProviderMessageID
+	}
+
 	if err != nil {
 		status, code := mapDomainError(err)
-		s.recordAudit(r, n.AppID, audit.ActionNotificationSend, audit.ResourceNotification, res.NotificationID, audit.OutcomeFailure, status, err.Error(), map[string]any{
-			"channel":  n.Channel,
-			"template": n.Template,
-			"async":    n.Async,
-		})
+		s.recordAudit(r, n.AppID, audit.ActionNotificationSend, audit.ResourceNotification, res.NotificationID, audit.OutcomeFailure, status, err.Error(), details)
 		writeError(w, r, status, code, err.Error())
 		return
 	}
@@ -153,13 +166,27 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	if res.Status == domain.StatusQueued {
 		httpStatus = http.StatusAccepted
 	}
-	s.recordAudit(r, n.AppID, audit.ActionNotificationSend, audit.ResourceNotification, res.NotificationID, audit.OutcomeSuccess, httpStatus, "", map[string]any{
-		"channel":  res.Channel,
-		"template": n.Template,
-		"status":   res.Status,
-		"async":    n.Async,
-	})
+	outcome := audit.OutcomeSuccess
+	errMsg := ""
+	if res.Status == domain.StatusFailed {
+		outcome = audit.OutcomeFailure
+		errMsg = res.Error
+	}
+	s.recordAudit(r, n.AppID, audit.ActionNotificationSend, audit.ResourceNotification, res.NotificationID, outcome, httpStatus, errMsg, details)
 	writeJSON(w, httpStatus, res)
+}
+
+func recipientTarget(r domain.Recipient) string {
+	if r.Email != "" {
+		return r.Email
+	}
+	if r.Phone != "" {
+		return r.Phone
+	}
+	if r.DeviceToken != "" {
+		return r.DeviceToken
+	}
+	return ""
 }
 
 type batchRequest struct {

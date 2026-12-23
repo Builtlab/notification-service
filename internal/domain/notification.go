@@ -94,6 +94,7 @@ type SendResult struct {
 	Status            Status    `json:"status"`
 	Attempts          int       `json:"attempts"`
 	Error             string    `json:"error,omitempty"`
+	IdempotentReplay  bool      `json:"idempotent_replay,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }
