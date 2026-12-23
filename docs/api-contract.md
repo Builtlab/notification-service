@@ -265,14 +265,19 @@ Query parameters:
 ### 8.1. Đăng ký API Key cho 1 service — `POST /api/v1/admin/api-keys`
 ```json
 {
-  "app_id": "public-landing",
-  "name": "Public Contact Form",
-  "scopes": ["notifications:send", "templates:read"],
-  "rate_limit_rps": 5,
-  "rate_limit_burst": 10,
+  "app_id": "nutrifit",
+  "name": "NutriFit Production",
+  "scopes": ["notifications:send", "templates:read", "templates:write"],
+  "default_from": "no-reply@builtlab.io.vn",
+  "default_from_name": "NutriFit",
+  "allowed_from_names": ["NutriFit", "NutriFit Coach", "NutriFit Billing"],
+  "rate_limit_rps": 50,
+  "rate_limit_burst": 100,
   "expires_at": "2027-12-31T23:59:59Z"
 }
 ```
+- `default_from_name`: Brand name mặc định khi service không truyền `from_name` trong request gửi mail.
+- `allowed_from_names`: Danh sách các brand name mà service được phép chọn qua `from_name` (bỏ trống = không giới hạn).
 - `rate_limit_rps` & `rate_limit_burst`: tùy chọn; bỏ trống = dùng global default từ `.env`.
 - **Response `201 Created`**: Trả về `key` (metadata) và `plaintext_key` (`ntf_live_...` — **chỉ hiển thị duy nhất 1 lần**).
 

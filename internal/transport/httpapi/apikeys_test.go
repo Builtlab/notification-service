@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuDaMyker/notification-service/internal/apikey"
 	"github.com/QuDaMyker/notification-service/internal/audit"
 	"github.com/QuDaMyker/notification-service/internal/channel"
+	"github.com/QuDaMyker/notification-service/internal/domain"
 	emailprovider "github.com/QuDaMyker/notification-service/internal/provider/email"
 	"github.com/QuDaMyker/notification-service/internal/service"
 	"github.com/QuDaMyker/notification-service/internal/template"
@@ -130,4 +132,95 @@ func TestHTTPAPI_ServiceAPIKeyCRUDAndAppBinding(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked key = %d, want 401", rec.Code)
 	}
+}
+
+func TestHTTPAPI_ServiceAPIKeyMultiBrandSender(t *testing.T) {
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var capturedFromName string
+	captureSender := &captureEmailSender{onSend: func(fromName string) { capturedFromName = fromName }}
+
+	reg := channel.NewRegistry()
+	reg.Register(captureSender)
+
+	eng, err := template.NewEngine("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp := service.NewDispatcher(reg, eng, nil, service.NewMemoryStore(time.Minute), service.RetryPolicy{MaxAttempts: 1}, discardLog)
+	keyMgr := apikey.NewManager(apikey.NewMemoryStore())
+
+	srv := NewServer(disp, nil, []string{"admin-key"}, discardLog, WithAPIKeyManager(keyMgr, []string{"admin-key"}))
+
+	// Register a key with default_from_name + multiple allowed_from_names.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/api-keys", bytes.NewBufferString(`{
+		"app_id": "nutrifit",
+		"name": "NutriFit Multi-Brand",
+		"default_from_name": "NutriFit",
+		"allowed_from_names": ["NutriFit", "NutriFit Coach", "NutriFit Billing"]
+	}`))
+	req.Header.Set("X-API-Key", "admin-key")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create key = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var created apikey.CreateResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	// 1. Omitting from_name applies key's default_from_name ("NutriFit").
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/notifications/send", bytes.NewBufferString(`{
+		"channel": "email",
+		"recipient": {"email": "u@example.com"},
+		"subject": "Hi",
+		"body_text": "Hello"
+	}`))
+	req.Header.Set("X-API-Key", created.PlaintextKey)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || capturedFromName != "NutriFit" {
+		t.Fatalf("default brand: code=%d fromName=%q", rec.Code, capturedFromName)
+	}
+
+	// 2. Selecting another allowed brand name ("NutriFit Coach") succeeds.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/notifications/send", bytes.NewBufferString(`{
+		"channel": "email",
+		"recipient": {"email": "u@example.com"},
+		"from_name": "NutriFit Coach",
+		"subject": "Coach tip",
+		"body_text": "Drink water"
+	}`))
+	req.Header.Set("X-API-Key", created.PlaintextKey)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || capturedFromName != "NutriFit Coach" {
+		t.Fatalf("allowed brand: code=%d fromName=%q", rec.Code, capturedFromName)
+	}
+
+	// 3. Using an unauthorized brand name ("Fake Brand") is rejected with 400.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/notifications/send", bytes.NewBufferString(`{
+		"channel": "email",
+		"recipient": {"email": "u@example.com"},
+		"from_name": "Fake Brand",
+		"subject": "Spoof",
+		"body_text": "Nope"
+	}`))
+	req.Header.Set("X-API-Key", created.PlaintextKey)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unauthorized brand: code=%d, want 400", rec.Code)
+	}
+}
+
+type captureEmailSender struct {
+	onSend func(fromName string)
+}
+
+func (c *captureEmailSender) Channel() domain.Channel { return domain.ChannelEmail }
+func (c *captureEmailSender) Name() string            { return "capture" }
+func (c *captureEmailSender) Send(_ context.Context, msg domain.RenderedMessage) (domain.SendResult, error) {
+	if c.onSend != nil {
+		c.onSend(msg.FromName)
+	}
+	return domain.SendResult{NotificationID: msg.NotificationID, Status: domain.StatusSent}, nil
 }

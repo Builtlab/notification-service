@@ -22,8 +22,17 @@ const (
 	traceIDKey          ctxKey = "trace_id"
 	actorKeyHashKey     ctxKey = "actor_key_hash"
 	authAppIDKey        ctxKey = "auth_app_id"
+	authServiceKeyKey   ctxKey = "auth_service_key"
 	serviceRateLimitKey ctxKey = "service_rate_limit"
 )
+
+// AuthenticatedServiceKeyFromContext returns the verified DB-backed ServiceKey for the current request, if any.
+func AuthenticatedServiceKeyFromContext(ctx context.Context) (*apikey.ServiceKey, bool) {
+	if v, ok := ctx.Value(authServiceKeyKey).(*apikey.ServiceKey); ok && v != nil {
+		return v, true
+	}
+	return nil, false
+}
 
 // ServiceRateLimit holds optional per-service RPS/burst overrides from a DB-backed ServiceKey.
 type ServiceRateLimit struct {
@@ -208,6 +217,7 @@ func apiKeyAuthMiddleware(apiKeys, adminKeys []string, keyManager *apikey.Manage
 
 			var (
 				boundAppID  string
+				boundKey    *apikey.ServiceKey
 				customLimit *ServiceRateLimit
 			)
 			if !isStaticKey && keyManager != nil {
@@ -216,6 +226,8 @@ func apiKeyAuthMiddleware(apiKeys, adminKeys []string, keyManager *apikey.Manage
 						writeError(w, r, http.StatusForbidden, "FORBIDDEN", "admin API key required")
 						return
 					}
+					kCopy := svcKey
+					boundKey = &kCopy
 					boundAppID = svcKey.AppID
 					if svcKey.RateLimitRPS != nil && *svcKey.RateLimitRPS > 0 {
 						burst := 0
@@ -249,6 +261,9 @@ func apiKeyAuthMiddleware(apiKeys, adminKeys []string, keyManager *apikey.Manage
 			ctx := context.WithValue(r.Context(), actorKeyHashKey, keyHash)
 			if boundAppID != "" {
 				ctx = context.WithValue(ctx, authAppIDKey, boundAppID)
+			}
+			if boundKey != nil {
+				ctx = context.WithValue(ctx, authServiceKeyKey, boundKey)
 			}
 			if customLimit != nil {
 				ctx = context.WithValue(ctx, serviceRateLimitKey, *customLimit)
