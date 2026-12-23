@@ -84,7 +84,7 @@ All `/api/v1/*` routes require `X-API-Key: <key>` or `Authorization: Bearer <key
 | `GET` | `/readyz` | Readiness probe + registered channels |
 | `POST` | `/api/v1/notifications/send` | Send single notification (sync `200` or async `202`) |
 | `POST` | `/api/v1/notifications/batch` | Send up to 100 notifications |
-| `GET` | `/api/v1/notifications` | List notification history (`?app_id=&channel=&status=&limit=&offset=`) |
+| `GET` | `/api/v1/notifications` | List notification history (`?trace_id=&app_id=&channel=&status=&limit=&offset=`) |
 | `GET` | `/api/v1/notifications/{id}` | Check delivery status |
 | `GET` | `/api/v1/templates` | List available templates (`?app_id=&channel=`) |
 | `POST` | `/api/v1/templates` | Create/upsert template (`multipart/form-data` file upload or `application/json`, up to 2 MiB) |
@@ -93,7 +93,7 @@ All `/api/v1/*` routes require `X-API-Key: <key>` or `Authorization: Bearer <key
 | `DELETE` | `/api/v1/templates/{id}` | Delete stored template by ID |
 | `POST` | `/api/v1/templates/preview` | Preview a saved template or inline draft without sending |
 | `GET` | `/api/v1/channels` | List registered channels |
-| `GET` | `/api/v1/audit-logs` | Query immutable audit logs (`?action=&actor_app_id=&resource_type=&resource_id=&outcome=&limit=&offset=`) |
+| `GET` | `/api/v1/audit-logs` | Query immutable audit logs (`?trace_id=&action=&actor_app_id=&resource_type=&resource_id=&outcome=&limit=&offset=`) |
 
 ### Example: Send Template Email
 

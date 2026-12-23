@@ -12,6 +12,7 @@ import (
 // NotificationRecord holds the full persisted state of a notification.
 type NotificationRecord struct {
 	Result         domain.SendResult
+	TraceID        string
 	IdempotencyKey string
 	AppID          string
 	Recipient      domain.Recipient
@@ -35,6 +36,7 @@ type DeliveryAttempt struct {
 
 // ListFilter filters notification history queries.
 type ListFilter struct {
+	TraceID string
 	AppID   string
 	Channel domain.Channel
 	Status  domain.Status
@@ -45,6 +47,7 @@ type ListFilter struct {
 // NotificationSummary is returned by notification history listing endpoints.
 type NotificationSummary struct {
 	NotificationID    string         `json:"notification_id"`
+	TraceID           string         `json:"trace_id,omitempty"`
 	AppID             string         `json:"app_id,omitempty"`
 	Channel           domain.Channel `json:"channel"`
 	RecipientEmail    string         `json:"recipient_email,omitempty"`
@@ -154,6 +157,9 @@ func (s *MemoryStore) List(_ context.Context, filter ListFilter) ([]Notification
 			continue
 		}
 		rec := entry.record
+		if filter.TraceID != "" && rec.TraceID != filter.TraceID {
+			continue
+		}
 		if filter.AppID != "" && rec.AppID != filter.AppID {
 			continue
 		}
@@ -165,6 +171,7 @@ func (s *MemoryStore) List(_ context.Context, filter ListFilter) ([]Notification
 		}
 		all = append(all, NotificationSummary{
 			NotificationID:    rec.Result.NotificationID,
+			TraceID:           rec.TraceID,
 			AppID:             rec.AppID,
 			Channel:           rec.Result.Channel,
 			RecipientEmail:    rec.Recipient.Email,

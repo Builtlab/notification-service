@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/QuDaMyker/notification-service/internal/audit"
 	"github.com/QuDaMyker/notification-service/internal/domain"
 	"github.com/QuDaMyker/notification-service/internal/service"
 	"github.com/QuDaMyker/notification-service/migrations"
@@ -150,17 +151,18 @@ func (s *Store) Save(ctx context.Context, rec service.NotificationRecord) error 
 
 	const q = `
 		INSERT INTO notifications (
-			id, idempotency_key, app_id, channel,
+			id, trace_id, idempotency_key, app_id, channel,
 			recipient_email, recipient_device_token, recipient_phone, recipient_json,
 			template, subject, status, provider, provider_message_id,
 			attempts, error, metadata_json, created_at, updated_at
 		) VALUES (
-			$1, $2, $3, $4,
-			$5, $6, $7, $8,
-			$9, $10, $11, $12, $13,
-			$14, $15, $16, $17, $18
+			$1, $2, $3, $4, $5,
+			$6, $7, $8, $9,
+			$10, $11, $12, $13, $14,
+			$15, $16, $17, $18, $19
 		)
 		ON CONFLICT (id) DO UPDATE SET
+			trace_id = CASE WHEN EXCLUDED.trace_id <> '' THEN EXCLUDED.trace_id ELSE notifications.trace_id END,
 			status = EXCLUDED.status,
 			provider = CASE WHEN EXCLUDED.provider <> '' THEN EXCLUDED.provider ELSE notifications.provider END,
 			provider_message_id = CASE WHEN EXCLUDED.provider_message_id <> '' THEN EXCLUDED.provider_message_id ELSE notifications.provider_message_id END,
@@ -170,8 +172,9 @@ func (s *Store) Save(ctx context.Context, rec service.NotificationRecord) error 
 			updated_at = EXCLUDED.updated_at
 	`
 
-	_, err = s.pool.Exec(ctx, q,
+	args := []any{
 		rec.Result.NotificationID,
+		rec.TraceID,
 		idempKey,
 		rec.AppID,
 		string(rec.Result.Channel),
@@ -189,7 +192,59 @@ func (s *Store) Save(ctx context.Context, rec service.NotificationRecord) error 
 		metaJSON,
 		rec.Result.CreatedAt,
 		rec.Result.UpdatedAt,
-	)
+	}
+
+	// When called within an HTTP service request that hasn't been audited yet,
+	// persist the notification and its audit log entry atomically in one transaction.
+	if meta := audit.RequestMetaFromContext(ctx); meta != nil && !meta.IsRecorded() {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, q, args...); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		reqID, traceID, actorApp, keyHash, ip := meta.Snapshot()
+		if actorApp == "" {
+			actorApp = rec.AppID
+		}
+		if traceID == "" {
+			traceID = rec.TraceID
+		}
+		statusCode := 200
+		if rec.Result.Status == domain.StatusQueued {
+			statusCode = 202
+		}
+		if err := insertAuditTx(ctx, tx, audit.Entry{
+			RequestID:    reqID,
+			TraceID:      traceID,
+			ActorAppID:   actorApp,
+			ActorKeyHash: keyHash,
+			ActorIP:      ip,
+			Action:       audit.ActionNotificationSend,
+			ResourceType: audit.ResourceNotification,
+			ResourceID:   rec.Result.NotificationID,
+			Outcome:      audit.OutcomeSuccess,
+			StatusCode:   statusCode,
+			Details: map[string]any{
+				"channel":  rec.Result.Channel,
+				"template": rec.Template,
+				"status":   rec.Result.Status,
+			},
+			CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		meta.MarkRecorded()
+		return nil
+	}
+
+	_, err = s.pool.Exec(ctx, q, args...)
 	return err
 }
 
@@ -282,6 +337,11 @@ func (s *Store) List(ctx context.Context, filter service.ListFilter) ([]service.
 	var args []any
 	argIdx := 1
 
+	if filter.TraceID != "" {
+		conds = append(conds, fmt.Sprintf("trace_id = $%d", argIdx))
+		args = append(args, filter.TraceID)
+		argIdx++
+	}
 	if filter.AppID != "" {
 		conds = append(conds, fmt.Sprintf("app_id = $%d", argIdx))
 		args = append(args, filter.AppID)
@@ -299,7 +359,7 @@ func (s *Store) List(ctx context.Context, filter service.ListFilter) ([]service.
 	}
 
 	q := `
-		SELECT id, app_id, channel, recipient_email, recipient_phone, template, subject,
+		SELECT id, trace_id, app_id, channel, recipient_email, recipient_phone, template, subject,
 		       status, provider, provider_message_id, attempts, error, created_at, updated_at
 		FROM notifications
 	`
@@ -321,6 +381,7 @@ func (s *Store) List(ctx context.Context, filter service.ListFilter) ([]service.
 		var ch, status string
 		if err := rows.Scan(
 			&item.NotificationID,
+			&item.TraceID,
 			&item.AppID,
 			&ch,
 			&item.RecipientEmail,

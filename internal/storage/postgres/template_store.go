@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/QuDaMyker/notification-service/internal/audit"
 	"github.com/QuDaMyker/notification-service/internal/domain"
 	"github.com/QuDaMyker/notification-service/internal/template"
 )
@@ -51,13 +52,61 @@ func (s *TemplateStore) Upsert(ctx context.Context, t template.StoredTemplate) (
 		RETURNING id, app_id, channel, name, locale, description, subject, body_html, body_text, version, created_at, updated_at
 	`
 
-	return s.scanOne(ctx, q,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return template.StoredTemplate{}, err
+	}
+
+	saved, err := scanTemplateRow(tx.QueryRow(ctx, q,
 		t.ID, t.AppID, string(t.Channel), t.Name, t.Locale, t.Description,
 		t.Subject, t.BodyHTML, t.BodyText, now,
-	)
+	))
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return template.StoredTemplate{}, err
+	}
+
+	meta := audit.RequestMetaFromContext(ctx)
+	reqID, traceID, actorApp, keyHash, ip := meta.Snapshot()
+	if actorApp == "" {
+		actorApp = saved.AppID
+	}
+	statusCode := 201
+	if saved.Version > 1 {
+		statusCode = 200
+	}
+	if err := insertAuditTx(ctx, tx, audit.Entry{
+		RequestID:    reqID,
+		TraceID:      traceID,
+		ActorAppID:   actorApp,
+		ActorKeyHash: keyHash,
+		ActorIP:      ip,
+		Action:       audit.ActionTemplateUpsert,
+		ResourceType: audit.ResourceTemplate,
+		ResourceID:   saved.ID,
+		Outcome:      audit.OutcomeSuccess,
+		StatusCode:   statusCode,
+		Details: map[string]any{
+			"app_id":  saved.AppID,
+			"channel": saved.Channel,
+			"name":    saved.Name,
+			"locale":  saved.Locale,
+			"version": saved.Version,
+		},
+		CreatedAt: now,
+	}); err != nil {
+		_ = tx.Rollback(ctx)
+		return template.StoredTemplate{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return template.StoredTemplate{}, err
+	}
+	meta.MarkRecorded()
+	return saved, nil
 }
 
-// UpdateByID updates an existing template by ID and increments its version.
+// UpdateByID updates an existing template by ID and increments its version atomically with an audit log.
 func (s *TemplateStore) UpdateByID(ctx context.Context, t template.StoredTemplate) (template.StoredTemplate, error) {
 	t.Normalize()
 	now := time.Now().UTC()
@@ -78,14 +127,58 @@ func (s *TemplateStore) UpdateByID(ctx context.Context, t template.StoredTemplat
 		RETURNING id, app_id, channel, name, locale, description, subject, body_html, body_text, version, created_at, updated_at
 	`
 
-	updated, err := s.scanOne(ctx, q,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return template.StoredTemplate{}, err
+	}
+
+	updated, err := scanTemplateRow(tx.QueryRow(ctx, q,
 		t.ID, t.AppID, string(t.Channel), t.Name, t.Locale, t.Description,
 		t.Subject, t.BodyHTML, t.BodyText, now,
-	)
+	))
 	if errors.Is(err, pgx.ErrNoRows) {
+		_ = tx.Rollback(ctx)
 		return template.StoredTemplate{}, domain.ErrTemplateNotFound
 	}
-	return updated, err
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return template.StoredTemplate{}, err
+	}
+
+	meta := audit.RequestMetaFromContext(ctx)
+	reqID, traceID, actorApp, keyHash, ip := meta.Snapshot()
+	if actorApp == "" {
+		actorApp = updated.AppID
+	}
+	if err := insertAuditTx(ctx, tx, audit.Entry{
+		RequestID:    reqID,
+		TraceID:      traceID,
+		ActorAppID:   actorApp,
+		ActorKeyHash: keyHash,
+		ActorIP:      ip,
+		Action:       audit.ActionTemplateUpdate,
+		ResourceType: audit.ResourceTemplate,
+		ResourceID:   updated.ID,
+		Outcome:      audit.OutcomeSuccess,
+		StatusCode:   200,
+		Details: map[string]any{
+			"app_id":  updated.AppID,
+			"channel": updated.Channel,
+			"name":    updated.Name,
+			"locale":  updated.Locale,
+			"version": updated.Version,
+		},
+		CreatedAt: now,
+	}); err != nil {
+		_ = tx.Rollback(ctx)
+		return template.StoredTemplate{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return template.StoredTemplate{}, err
+	}
+	meta.MarkRecorded()
+	return updated, nil
 }
 
 // GetByID fetches a template by its unique ID.
@@ -175,19 +268,57 @@ func (s *TemplateStore) List(ctx context.Context, appID string, ch domain.Channe
 	return out, rows.Err()
 }
 
-// Delete removes a template by ID and returns whether a row was deleted.
+// Delete removes a template by ID atomically with an audit log entry.
 func (s *TemplateStore) Delete(ctx context.Context, id string) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM templates WHERE id = $1`, id)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() > 0, nil
+
+	tag, err := tx.Exec(ctx, `DELETE FROM templates WHERE id = $1`, id)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		_ = tx.Rollback(ctx)
+		return false, nil
+	}
+
+	meta := audit.RequestMetaFromContext(ctx)
+	reqID, traceID, actorApp, keyHash, ip := meta.Snapshot()
+	if err := insertAuditTx(ctx, tx, audit.Entry{
+		RequestID:    reqID,
+		TraceID:      traceID,
+		ActorAppID:   actorApp,
+		ActorKeyHash: keyHash,
+		ActorIP:      ip,
+		Action:       audit.ActionTemplateDelete,
+		ResourceType: audit.ResourceTemplate,
+		ResourceID:   id,
+		Outcome:      audit.OutcomeSuccess,
+		StatusCode:   204,
+		CreatedAt:    time.Now().UTC(),
+	}); err != nil {
+		_ = tx.Rollback(ctx)
+		return false, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	meta.MarkRecorded()
+	return true, nil
 }
 
 func (s *TemplateStore) scanOne(ctx context.Context, query string, args ...any) (template.StoredTemplate, error) {
+	return scanTemplateRow(s.pool.QueryRow(ctx, query, args...))
+}
+
+func scanTemplateRow(row pgx.Row) (template.StoredTemplate, error) {
 	var t template.StoredTemplate
 	var chStr string
-	err := s.pool.QueryRow(ctx, query, args...).Scan(
+	err := row.Scan(
 		&t.ID, &t.AppID, &chStr, &t.Name, &t.Locale, &t.Description,
 		&t.Subject, &t.BodyHTML, &t.BodyText, &t.Version, &t.CreatedAt, &t.UpdatedAt,
 	)

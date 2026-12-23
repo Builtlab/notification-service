@@ -50,6 +50,7 @@ type Recipient struct {
 // Notification is the transport-agnostic command accepted via HTTP or a message broker (RabbitMQ/Kafka).
 type Notification struct {
 	ID             string            `json:"id,omitempty"`
+	TraceID        string            `json:"trace_id,omitempty"`
 	IdempotencyKey string            `json:"idempotency_key,omitempty"`
 	AppID          string            `json:"app_id,omitempty"`
 	Channel        Channel           `json:"channel"`

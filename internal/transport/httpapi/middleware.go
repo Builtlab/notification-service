@@ -18,12 +18,21 @@ type ctxKey string
 
 const (
 	requestIDKey    ctxKey = "request_id"
+	traceIDKey      ctxKey = "trace_id"
 	actorKeyHashKey ctxKey = "actor_key_hash"
 )
 
 // RequestIDFromContext returns the request ID stored in ctx, if any.
 func RequestIDFromContext(ctx context.Context) string {
 	if v, ok := ctx.Value(requestIDKey).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// TraceIDFromContext returns the distributed trace ID stored in ctx, if any.
+func TraceIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(traceIDKey).(string); ok {
 		return v
 	}
 	return ""
@@ -54,6 +63,23 @@ func clientIP(r *http.Request) string {
 	return strings.TrimSpace(r.RemoteAddr)
 }
 
+// extractTraceID resolves a trace ID from X-Trace-ID, W3C traceparent, or generates a 32-hex ID.
+func extractTraceID(r *http.Request) string {
+	if tid := strings.TrimSpace(r.Header.Get("X-Trace-ID")); tid != "" {
+		return tid
+	}
+	// W3C Trace Context: "00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>"
+	if tp := strings.TrimSpace(r.Header.Get("traceparent")); tp != "" {
+		parts := strings.Split(tp, "-")
+		if len(parts) >= 2 && len(parts[1]) == 32 {
+			return parts[1]
+		}
+	}
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
 func requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
@@ -62,8 +88,21 @@ func requestIDMiddleware(next http.Handler) http.Handler {
 			_, _ = rand.Read(b)
 			reqID = "req_" + hex.EncodeToString(b)
 		}
+		traceID := extractTraceID(r)
+
 		w.Header().Set("X-Request-ID", reqID)
+		w.Header().Set("X-Trace-ID", traceID)
+
+		meta := &audit.RequestMeta{
+			RequestID:  reqID,
+			TraceID:    traceID,
+			ActorAppID: strings.TrimSpace(r.Header.Get("X-App-ID")),
+			ActorIP:    clientIP(r),
+		}
+
 		ctx := context.WithValue(r.Context(), requestIDKey, reqID)
+		ctx = context.WithValue(ctx, traceIDKey, traceID)
+		ctx = audit.WithRequestMeta(ctx, meta)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -90,6 +129,7 @@ func loggingMiddleware(log *slog.Logger) func(http.Handler) http.Handler {
 				"status", rec.status,
 				"duration_ms", time.Since(start).Milliseconds(),
 				"request_id", RequestIDFromContext(r.Context()),
+				"trace_id", TraceIDFromContext(r.Context()),
 			)
 		})
 	}
@@ -104,6 +144,7 @@ func recoverMiddleware(log *slog.Logger) func(http.Handler) http.Handler {
 						"panic", rec,
 						"path", r.URL.Path,
 						"request_id", RequestIDFromContext(r.Context()),
+						"trace_id", TraceIDFromContext(r.Context()),
 					)
 					writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
 				}
@@ -136,7 +177,12 @@ func apiKeyAuthMiddleware(apiKeys []string) func(http.Handler) http.Handler {
 				writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid API key")
 				return
 			}
-			ctx := context.WithValue(r.Context(), actorKeyHashKey, audit.HashAPIKey(provided))
+
+			keyHash := audit.HashAPIKey(provided)
+			if meta := audit.RequestMetaFromContext(r.Context()); meta != nil {
+				meta.SetActorKeyHash(keyHash)
+			}
+			ctx := context.WithValue(r.Context(), actorKeyHashKey, keyHash)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

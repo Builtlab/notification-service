@@ -10,28 +10,117 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	ActionNotificationSend      = "notification.send"
 	ActionNotificationBatchSend = "notification.batch_send"
+	ActionNotificationList      = "notification.list"
+	ActionNotificationGet       = "notification.get"
 	ActionTemplateUpsert        = "template.upsert"
 	ActionTemplateUpdate        = "template.update"
 	ActionTemplateDelete        = "template.delete"
+	ActionTemplateList          = "template.list"
+	ActionTemplateGet           = "template.get"
+	ActionTemplatePreview       = "template.preview"
+	ActionChannelList           = "channel.list"
+	ActionAuditList             = "audit.list"
+	ActionAPIRequest            = "api.request"
 
 	ResourceNotification = "notification"
 	ResourceTemplate     = "template"
+	ResourceChannel      = "channel"
+	ResourceAuditLog     = "audit_log"
+	ResourceAPI          = "api"
 
 	OutcomeSuccess = "success"
 	OutcomeFailure = "failure"
 )
+
+type requestMetaKey struct{}
+
+// RequestMeta carries caller attribution from the HTTP layer down to transactional DB stores
+// so writes can atomically insert data + audit_logs in the same PostgreSQL transaction.
+type RequestMeta struct {
+	mu           sync.RWMutex
+	RequestID    string
+	TraceID      string
+	ActorAppID   string
+	ActorKeyHash string
+	ActorIP      string
+	recorded     atomic.Bool
+}
+
+// SetActorKeyHash safely sets the hashed API key fingerprint on RequestMeta.
+func (m *RequestMeta) SetActorKeyHash(hash string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.ActorKeyHash = hash
+	m.mu.Unlock()
+}
+
+// SetActorAppID safely updates the actor app ID if not already set.
+func (m *RequestMeta) SetActorAppID(appID string) {
+	if m == nil || strings.TrimSpace(appID) == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.ActorAppID == "" {
+		m.ActorAppID = strings.TrimSpace(appID)
+	}
+	m.mu.Unlock()
+}
+
+// Snapshot returns a concurrency-safe copy of attribution fields.
+func (m *RequestMeta) Snapshot() (reqID, traceID, appID, keyHash, ip string) {
+	if m == nil {
+		return "", "", "", "", ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.RequestID, m.TraceID, m.ActorAppID, m.ActorKeyHash, m.ActorIP
+}
+
+// MarkRecorded marks this request as already audited (e.g. by a committed DB transaction).
+func (m *RequestMeta) MarkRecorded() {
+	if m != nil {
+		m.recorded.Store(true)
+	}
+}
+
+// IsRecorded reports whether an audit log entry has already been persisted for this request.
+func (m *RequestMeta) IsRecorded() bool {
+	return m != nil && m.recorded.Load()
+}
+
+// WithRequestMeta attaches RequestMeta to ctx.
+func WithRequestMeta(ctx context.Context, meta *RequestMeta) context.Context {
+	return context.WithValue(ctx, requestMetaKey{}, meta)
+}
+
+// RequestMetaFromContext extracts RequestMeta from ctx, if present.
+func RequestMetaFromContext(ctx context.Context) *RequestMeta {
+	if v, ok := ctx.Value(requestMetaKey{}).(*RequestMeta); ok {
+		return v
+	}
+	return nil
+}
+
+// NewAuditID generates a unique audit log identifier.
+func NewAuditID() string {
+	return newAuditID()
+}
 
 // Entry represents a single immutable audit log event.
 // Never store raw API keys, passwords, or full template HTML bodies in Details.
 type Entry struct {
 	ID           string         `json:"id"`
 	RequestID    string         `json:"request_id,omitempty"`
+	TraceID      string         `json:"trace_id,omitempty"`
 	ActorAppID   string         `json:"actor_app_id,omitempty"`
 	ActorKeyHash string         `json:"actor_key_hash,omitempty"`
 	ActorIP      string         `json:"actor_ip,omitempty"`
@@ -47,6 +136,7 @@ type Entry struct {
 
 // Filter scopes audit log queries.
 type Filter struct {
+	TraceID      string
 	Action       string
 	ActorAppID   string
 	ResourceType string
@@ -150,6 +240,9 @@ func (s *MemoryStore) List(_ context.Context, f Filter) ([]Entry, error) {
 
 	filtered := make([]Entry, 0, len(s.entries))
 	for _, e := range s.entries {
+		if f.TraceID != "" && e.TraceID != f.TraceID {
+			continue
+		}
 		if f.Action != "" && e.Action != f.Action {
 			continue
 		}

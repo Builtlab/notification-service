@@ -7,10 +7,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/QuDaMyker/notification-service/internal/audit"
 )
+
+type sqlExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
 
 // AuditStore implements audit.Store backed by PostgreSQL.
 type AuditStore struct {
@@ -24,6 +30,18 @@ func NewAuditStore(pool *pgxpool.Pool) *AuditStore {
 
 // Record inserts an immutable audit log entry.
 func (s *AuditStore) Record(ctx context.Context, e audit.Entry) error {
+	return insertAuditExec(ctx, s.pool, e)
+}
+
+// insertAuditTx inserts an immutable audit log entry inside an existing PostgreSQL transaction.
+func insertAuditTx(ctx context.Context, tx pgx.Tx, e audit.Entry) error {
+	return insertAuditExec(ctx, tx, e)
+}
+
+func insertAuditExec(ctx context.Context, exec sqlExecer, e audit.Entry) error {
+	if e.ID == "" {
+		e.ID = audit.NewAuditID()
+	}
 	detailsJSON, err := json.Marshal(e.Details)
 	if err != nil || string(detailsJSON) == "null" {
 		detailsJSON = []byte("{}")
@@ -35,19 +53,20 @@ func (s *AuditStore) Record(ctx context.Context, e audit.Entry) error {
 
 	const q = `
 		INSERT INTO audit_logs (
-			id, request_id, actor_app_id, actor_key_hash, actor_ip,
+			id, request_id, trace_id, actor_app_id, actor_key_hash, actor_ip,
 			action, resource_type, resource_id, outcome, status_code,
 			error, details_json, created_at
 		) VALUES (
-			$1, $2, $3, $4, $5,
-			$6, $7, $8, $9, $10,
-			$11, $12, $13
+			$1, $2, $3, $4, $5, $6,
+			$7, $8, $9, $10, $11,
+			$12, $13, $14
 		)
 	`
 
-	_, err = s.pool.Exec(ctx, q,
+	_, err = exec.Exec(ctx, q,
 		e.ID,
 		e.RequestID,
+		e.TraceID,
 		e.ActorAppID,
 		e.ActorKeyHash,
 		e.ActorIP,
@@ -78,6 +97,11 @@ func (s *AuditStore) List(ctx context.Context, f audit.Filter) ([]audit.Entry, e
 	var args []any
 	idx := 1
 
+	if strings.TrimSpace(f.TraceID) != "" {
+		conds = append(conds, fmt.Sprintf("trace_id = $%d", idx))
+		args = append(args, strings.TrimSpace(f.TraceID))
+		idx++
+	}
 	if strings.TrimSpace(f.Action) != "" {
 		conds = append(conds, fmt.Sprintf("action = $%d", idx))
 		args = append(args, strings.TrimSpace(f.Action))
@@ -105,7 +129,7 @@ func (s *AuditStore) List(ctx context.Context, f audit.Filter) ([]audit.Entry, e
 	}
 
 	q := `
-		SELECT id, request_id, actor_app_id, actor_key_hash, actor_ip,
+		SELECT id, request_id, trace_id, actor_app_id, actor_key_hash, actor_ip,
 		       action, resource_type, resource_id, outcome, status_code,
 		       error, details_json, created_at
 		FROM audit_logs
@@ -127,7 +151,7 @@ func (s *AuditStore) List(ctx context.Context, f audit.Filter) ([]audit.Entry, e
 		var e audit.Entry
 		var detailsRaw []byte
 		if err := rows.Scan(
-			&e.ID, &e.RequestID, &e.ActorAppID, &e.ActorKeyHash, &e.ActorIP,
+			&e.ID, &e.RequestID, &e.TraceID, &e.ActorAppID, &e.ActorKeyHash, &e.ActorIP,
 			&e.Action, &e.ResourceType, &e.ResourceID, &e.Outcome, &e.StatusCode,
 			&e.Error, &detailsRaw, &e.CreatedAt,
 		); err != nil {
