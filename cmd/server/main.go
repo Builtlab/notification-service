@@ -55,10 +55,14 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	var store service.Store
-	storeDriver := "memory"
+	var (
+		store       service.Store
+		pgStore     *postgres.Store
+		storeDriver = "memory"
+	)
 	if cfg.Database.URL != "" {
-		pgStore, err := postgres.NewStore(ctx, cfg.Database.URL, cfg.Database.MaxConns, cfg.Database.AutoMigrate)
+		var err error
+		pgStore, err = postgres.NewStore(ctx, cfg.Database.URL, cfg.Database.MaxConns, cfg.Database.AutoMigrate)
 		if err != nil {
 			return fmt.Errorf("init postgres store: %w", err)
 		}
@@ -70,29 +74,24 @@ func run() error {
 	}
 
 	var (
-		pub      broker.Publisher
-		consumer broker.Consumer
+		pub         broker.Publisher
+		consumer    broker.Consumer
+		riverBroker *broker.RiverBroker
 	)
 	switch cfg.Broker.Driver {
-	case "redis":
-		rb, err := broker.NewRedisBroker(ctx, broker.RedisConfig{
-			Addr:          cfg.Redis.Addr,
-			Password:      cfg.Redis.Password,
-			DB:            cfg.Redis.DB,
-			Stream:        cfg.Redis.Stream,
-			DLQStream:     cfg.Redis.DLQStream,
-			Group:         cfg.Redis.Group,
-			Consumer:      cfg.Redis.Consumer,
-			Concurrency:   cfg.Broker.Concurrency,
-			MaxLen:        cfg.Redis.MaxLen,
-			BlockTimeout:  cfg.Redis.BlockTimeout,
-			ClaimIdleTime: cfg.Redis.ClaimIdleTime,
+	case "river":
+		var err error
+		riverBroker, err = broker.NewRiverBroker(ctx, broker.RiverConfig{
+			Pool:        pgStore.Pool(),
+			Concurrency: cfg.Broker.Concurrency,
+			MaxAttempts: cfg.Broker.MaxRetries,
+			AutoMigrate: cfg.Database.AutoMigrate,
 		}, log)
 		if err != nil {
-			return fmt.Errorf("init redis broker: %w", err)
+			return fmt.Errorf("init river broker: %w", err)
 		}
-		pub = rb
-		consumer = rb
+		pub = riverBroker
+		consumer = riverBroker
 	default:
 		mb := broker.NewMemoryBroker(cfg.Broker.Concurrency, cfg.Broker.BufferSize, log)
 		pub = mb
@@ -111,6 +110,10 @@ func run() error {
 		},
 		log,
 	)
+
+	if riverBroker != nil {
+		riverBroker.SetAttemptHandler(dispatcher.ProcessOnce)
+	}
 
 	if err := consumer.Start(ctx, dispatcher.Process); err != nil {
 		return fmt.Errorf("start broker: %w", err)

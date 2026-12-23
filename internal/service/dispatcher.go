@@ -104,7 +104,7 @@ func (d *Dispatcher) Send(ctx context.Context, n domain.Notification) (domain.Se
 		return domain.SendResult{}, err
 	}
 
-	if n.Async && d.publisher != nil {
+	if (n.Async || (n.ScheduledAt != nil && !n.ScheduledAt.IsZero())) && d.publisher != nil {
 		queued := domain.SendResult{
 			NotificationID: n.ID,
 			Channel:        n.Channel,
@@ -154,6 +154,107 @@ func (d *Dispatcher) Process(ctx context.Context, n domain.Notification) error {
 	}
 
 	_, err = d.deliverWithRetry(ctx, n, rendered)
+	return err
+}
+
+// ProcessOnce executes a single delivery attempt for brokers that manage retries themselves (e.g. River).
+func (d *Dispatcher) ProcessOnce(ctx context.Context, n domain.Notification, attempt, maxAttempts int) error {
+	if err := n.Validate(); err != nil {
+		return err
+	}
+	if n.ID == "" {
+		n.ID = newNotificationID()
+	}
+	if n.CreatedAt.IsZero() {
+		n.CreatedAt = time.Now().UTC()
+	}
+
+	rendered, err := d.render(n)
+	if err != nil {
+		d.saveRecord(ctx, n, n.Subject, domain.SendResult{
+			NotificationID: n.ID,
+			Channel:        n.Channel,
+			Status:         domain.StatusFailed,
+			Attempts:       attempt,
+			Error:          err.Error(),
+			CreatedAt:      n.CreatedAt,
+			UpdatedAt:      time.Now().UTC(),
+		})
+		return err
+	}
+
+	sender, err := d.registry.Get(n.Channel)
+	if err != nil {
+		return err
+	}
+
+	d.saveRecord(ctx, n, rendered.Subject, domain.SendResult{
+		NotificationID: n.ID,
+		Channel:        n.Channel,
+		Provider:       sender.Name(),
+		Status:         domain.StatusSending,
+		Attempts:       attempt,
+		CreatedAt:      n.CreatedAt,
+		UpdatedAt:      time.Now().UTC(),
+	})
+
+	start := time.Now()
+	res, err := sender.Send(ctx, rendered)
+	durationMs := time.Since(start).Milliseconds()
+
+	if err == nil {
+		res.NotificationID = n.ID
+		res.Channel = n.Channel
+		res.Attempts = attempt
+		res.CreatedAt = n.CreatedAt
+		res.UpdatedAt = time.Now().UTC()
+		res.Status = domain.StatusSent
+		d.saveRecord(ctx, n, rendered.Subject, res)
+		d.recordAttempt(ctx, DeliveryAttempt{
+			NotificationID: n.ID,
+			AttemptNumber:  attempt,
+			Provider:       sender.Name(),
+			Status:         domain.StatusSent,
+			DurationMs:     durationMs,
+			CreatedAt:      time.Now().UTC(),
+		})
+		return nil
+	}
+
+	var statusCode int
+	var de *domain.DeliveryError
+	if errors.As(err, &de) {
+		statusCode = de.StatusCode
+	}
+	retryable := domain.IsRetryable(err)
+
+	d.recordAttempt(ctx, DeliveryAttempt{
+		NotificationID: n.ID,
+		AttemptNumber:  attempt,
+		Provider:       sender.Name(),
+		Status:         domain.StatusFailed,
+		StatusCode:     statusCode,
+		Retryable:      retryable,
+		Error:          err.Error(),
+		DurationMs:     durationMs,
+		CreatedAt:      time.Now().UTC(),
+	})
+
+	finalStatus := domain.StatusFailed
+	if retryable && attempt < maxAttempts {
+		finalStatus = domain.StatusQueued
+	}
+	d.saveRecord(ctx, n, rendered.Subject, domain.SendResult{
+		NotificationID: n.ID,
+		Channel:        n.Channel,
+		Provider:       sender.Name(),
+		Status:         finalStatus,
+		Attempts:       attempt,
+		Error:          err.Error(),
+		CreatedAt:      n.CreatedAt,
+		UpdatedAt:      time.Now().UTC(),
+	})
+
 	return err
 }
 

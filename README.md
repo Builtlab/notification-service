@@ -10,7 +10,7 @@ Centralized, extensible notification microservice written in Go (stdlib-first, z
   - **Fallback / Local Dev**: `EMAIL_PROVIDER=smtp` (supports Cloudflare SMTP implicit TLS on port `465`, STARTTLS on `587`, and plain SMTP for local Mailpit on `1025`).
   - **Dry-run**: `EMAIL_PROVIDER=log` for zero-credential development.
 - **PostgreSQL Persistence (`pgx/v5`)**: Auto-migrates `notifications` & `notification_attempts` tables, durable idempotency keys, delivery audit logs, and history query API (`GET /api/v1/notifications`). Falls back to in-memory store when `DATABASE_URL` is empty.
-- **Redis Streams Queue (`go-redis/v9`)**: Durable async queue (`BROKER_DRIVER=redis`) with consumer groups (`XREADGROUP`), crashed-worker reclaim (`XAUTOCLAIM`), and Dead Letter Stream (`notifications:dlq`). Falls back to in-memory worker pool when `BROKER_DRIVER=memory`.
+- **River Job Queue (`riverqueue/river`)**: PostgreSQL-backed durable async queue (`BROKER_DRIVER=river`) with per-channel queues (`email`, `fcm`, `sms`), scheduled delivery (`scheduled_at`), non-blocking exponential backoff retries, and instant cancellation of permanent errors (`river.JobCancel`). Falls back to in-memory worker pool when `BROKER_DRIVER=memory`.
 - **Template Engine**: Go `html/template` (auto-escaped HTML) + `text/template` (subject & plain text), with embedded default templates (`welcome`, `otp`, `reset_password`) and runtime override via `TEMPLATES_DIR`.
 - **Reliability**: Idempotency keys (`X-Idempotency-Key`), exponential backoff retry for transient errors (`429`, `5xx`, network timeouts), immediate fail-fast for permanent errors (`4xx`), and sync or async (`202 Accepted`) dispatch.
 
