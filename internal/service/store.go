@@ -15,10 +15,15 @@ type NotificationRecord struct {
 	TraceID        string
 	IdempotencyKey string
 	AppID          string
+	From           string
+	FromName       string
 	Recipient      domain.Recipient
 	Template       string
 	Subject        string
 	Metadata       map[string]string
+	// Final indicates a terminal HTTP request outcome (queued/sent/failed) that should
+	// be committed atomically with an audit_logs entry when running in an HTTP request context.
+	Final bool
 }
 
 // DeliveryAttempt records an individual provider send attempt for audit and debugging.

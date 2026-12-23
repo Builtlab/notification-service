@@ -2,13 +2,22 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuDaMyker/notification-service/internal/audit"
+	"github.com/QuDaMyker/notification-service/internal/channel"
+	"github.com/QuDaMyker/notification-service/internal/domain"
+	"github.com/QuDaMyker/notification-service/internal/service"
+	"github.com/QuDaMyker/notification-service/internal/template"
 )
 
 func TestHTTPAPI_AuditLogs_AllRequestsAndTraceID(t *testing.T) {
@@ -113,5 +122,70 @@ func TestHTTPAPI_AuditLogs_AllRequestsAndTraceID(t *testing.T) {
 	}
 	if notifResp.Count != 1 {
 		t.Fatalf("expected 1 notification for trace_id, got %d", notifResp.Count)
+	}
+}
+
+type failingEmailSender struct{}
+
+func (failingEmailSender) Channel() domain.Channel { return domain.ChannelEmail }
+func (failingEmailSender) Name() string            { return "cloudflare_api" }
+func (failingEmailSender) Send(_ context.Context, _ domain.RenderedMessage) (domain.SendResult, error) {
+	return domain.SendResult{}, &domain.DeliveryError{
+		Provider:   "cloudflare_api",
+		StatusCode: 403,
+		Retryable:  false,
+		Err:        errors.New("cloudflare api error: [10203] sending_disabled"),
+	}
+}
+
+func TestHTTPAPI_AuditLogs_FailedSyncRecordsFailureAndDetails(t *testing.T) {
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := channel.NewRegistry()
+	reg.Register(failingEmailSender{})
+	eng, err := template.NewEngine("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp := service.NewDispatcher(reg, eng, nil, service.NewMemoryStore(time.Minute), service.RetryPolicy{MaxAttempts: 1}, discardLog)
+	auditLog := audit.NewLogger(audit.NewMemoryStore(), discardLog)
+	srv := NewServer(disp, auditLog, []string{"key-1"}, discardLog)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/send", bytes.NewBufferString(`{
+		"channel": "email",
+		"from": "no-reply@builtlab.io.vn",
+		"from_name": "NutriFit",
+		"recipient": {"email": "u@example.com"},
+		"template": "welcome",
+		"data": {"AppName": "NutriFit", "Name": "Danh"},
+		"async": false
+	}`))
+	req.Header.Set("X-API-Key", "key-1")
+	req.Header.Set("X-App-ID", "nutrifit")
+	req.Header.Set("X-Trace-ID", "trace-fail-001")
+	req.Header.Set("X-Idempotency-Key", "idem-fail-001")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("failed sync send = %d, want 502", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/audit-logs?trace_id=trace-fail-001", nil)
+	req.Header.Set("X-API-Key", "key-1")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var resp struct {
+		Count     int           `json:"count"`
+		AuditLogs []audit.Entry `json:"audit_logs"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Count != 1 {
+		t.Fatalf("expected 1 audit log, got %d", resp.Count)
+	}
+	e := resp.AuditLogs[0]
+	if e.Outcome != audit.OutcomeFailure || e.StatusCode != 502 || !strings.Contains(e.Error, "10203") {
+		t.Fatalf("unexpected failed audit entry: %+v", e)
+	}
+	if e.Details["provider"] != "cloudflare_api" || e.Details["from_name"] != "NutriFit" || e.Details["recipient"] != "u@example.com" || e.Details["idempotency_key"] != "idem-fail-001" {
+		t.Fatalf("missing tracing details in audit entry: %+v", e.Details)
 	}
 }
