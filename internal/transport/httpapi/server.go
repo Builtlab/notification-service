@@ -43,6 +43,10 @@ func NewServer(dispatcher *service.Dispatcher, apiKeys []string, log *slog.Logge
 	mux.HandleFunc("GET /api/v1/notifications", s.handleListNotifications)
 	mux.HandleFunc("GET /api/v1/notifications/{id}", s.handleGetStatus)
 	mux.HandleFunc("GET /api/v1/templates", s.handleListTemplates)
+	mux.HandleFunc("POST /api/v1/templates", s.handleCreateOrUpsertTemplate)
+	mux.HandleFunc("GET /api/v1/templates/{id}", s.handleGetTemplate)
+	mux.HandleFunc("PUT /api/v1/templates/{id}", s.handleUpdateTemplate)
+	mux.HandleFunc("DELETE /api/v1/templates/{id}", s.handleDeleteTemplate)
 	mux.HandleFunc("POST /api/v1/templates/preview", s.handlePreviewTemplate)
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 
@@ -173,41 +177,6 @@ func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleListTemplates(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"templates": s.dispatcher.ListTemplates(),
-	})
-}
-
-type previewRequest struct {
-	Channel  domain.Channel `json:"channel"`
-	Template string         `json:"template"`
-	Data     map[string]any `json:"data"`
-}
-
-func (s *Server) handlePreviewTemplate(w http.ResponseWriter, r *http.Request) {
-	var req previewRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error())
-		return
-	}
-	if req.Channel == "" {
-		req.Channel = domain.ChannelEmail
-	}
-	if strings.TrimSpace(req.Template) == "" {
-		writeError(w, r, http.StatusBadRequest, "INVALID_INPUT", "template name is required")
-		return
-	}
-
-	rendered, err := s.dispatcher.PreviewTemplate(req.Channel, req.Template, req.Data)
-	if err != nil {
-		status, code := mapDomainError(err)
-		writeError(w, r, status, code, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, rendered)
 }
 
 func (s *Server) handleListChannels(w http.ResponseWriter, _ *http.Request) {

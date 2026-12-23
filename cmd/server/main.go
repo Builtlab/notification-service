@@ -69,8 +69,10 @@ func run() error {
 		defer pgStore.Close()
 		store = pgStore
 		storeDriver = "postgres"
+		tmplEngine.SetStore(postgres.NewTemplateStore(pgStore.Pool()))
 	} else {
 		store = service.NewMemoryStore(cfg.Broker.IdempotencyTTL)
+		tmplEngine.SetStore(template.NewMemoryStore())
 	}
 
 	var (
