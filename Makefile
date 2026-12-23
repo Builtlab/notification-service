@@ -4,6 +4,7 @@ CMD_PATH := ./cmd/server
 IMAGE ?= quocdanhmyker/notification-service
 TAG ?= $(shell git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD)
 PLATFORMS ?= linux/amd64,linux/arm64
+BUILDER ?= notification-multiarch
 
 .PHONY: help build run test test-race cover vet fmt docker-up docker-down docker-build docker-push release clean
 
@@ -43,7 +44,8 @@ docker-build: ## Build local Docker image ($(IMAGE):$(TAG))
 	docker build -t $(IMAGE):$(TAG) .
 
 docker-push: ## Build and push multi-arch Docker image ($(IMAGE):$(TAG)) to Docker Hub
-	docker buildx build --platform $(PLATFORMS) -t $(IMAGE):$(TAG) --push .
+	@docker buildx inspect $(BUILDER) >/dev/null 2>&1 || docker buildx create --name $(BUILDER) --driver docker-container
+	docker buildx build --builder $(BUILDER) --platform $(PLATFORMS) -t $(IMAGE):$(TAG) --push .
 
 release: ## Create annotated git tag and push to origin (usage: make release VERSION=v1.0.0)
 	@if [ -z "$(VERSION)" ]; then echo "Usage: make release VERSION=v1.0.0" >&2; exit 1; fi
