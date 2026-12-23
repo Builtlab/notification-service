@@ -127,6 +127,16 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		meta.SetActorAppID(n.AppID)
 	}
 
+	if svcKey, ok := AuthenticatedServiceKeyFromContext(r.Context()); ok {
+		from, fromName, err := svcKey.ResolveSender(n.From, n.FromName)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+			return
+		}
+		n.From = from
+		n.FromName = fromName
+	}
+
 	res, err := s.dispatcher.Send(r.Context(), n)
 	if err != nil {
 		status, code := mapDomainError(err)
@@ -177,6 +187,7 @@ func (s *Server) handleSendBatch(w http.ResponseWriter, r *http.Request) {
 		appID = boundApp
 	}
 	traceID := TraceIDFromContext(r.Context())
+	svcKey, hasSvcKey := AuthenticatedServiceKeyFromContext(r.Context())
 	for i := range req.Notifications {
 		if boundApp != "" {
 			req.Notifications[i].AppID = boundApp
@@ -185,6 +196,15 @@ func (s *Server) handleSendBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Notifications[i].TraceID == "" {
 			req.Notifications[i].TraceID = traceID
+		}
+		if hasSvcKey {
+			from, fromName, err := svcKey.ResolveSender(req.Notifications[i].From, req.Notifications[i].FromName)
+			if err != nil {
+				writeError(w, r, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+				return
+			}
+			req.Notifications[i].From = from
+			req.Notifications[i].FromName = fromName
 		}
 	}
 

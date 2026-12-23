@@ -416,6 +416,12 @@ paths:
                 scopes:
                   type: array
                   items: { type: string }
+                default_from: { type: string, format: email, example: no-reply@builtlab.io.vn }
+                default_from_name: { type: string, example: NutriFit }
+                allowed_from_names:
+                  type: array
+                  items: { type: string }
+                  example: ["NutriFit", "NutriFit Coach", "NutriFit Billing"]
                 rate_limit_rps: { type: number, format: double, example: 5 }
                 rate_limit_burst: { type: integer, example: 10 }
                 expires_at: { type: string, format: date-time }
@@ -481,6 +487,11 @@ paths:
               properties:
                 name: { type: string }
                 scopes:
+                  type: array
+                  items: { type: string }
+                default_from: { type: string, format: email }
+                default_from_name: { type: string }
+                allowed_from_names:
                   type: array
                   items: { type: string }
                 rate_limit_rps: { type: number, format: double }
@@ -707,6 +718,9 @@ components:
         name: { type: string }
         key_prefix: { type: string }
         scopes: { type: array, items: { type: string } }
+        default_from: { type: string, format: email }
+        default_from_name: { type: string }
+        allowed_from_names: { type: array, items: { type: string } }
         rate_limit_rps: { type: number, format: double }
         rate_limit_burst: { type: integer }
         expires_at: { type: string, format: date-time }

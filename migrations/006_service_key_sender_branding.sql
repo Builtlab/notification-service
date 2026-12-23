@@ -1,0 +1,4 @@
+ALTER TABLE service_api_keys
+    ADD COLUMN IF NOT EXISTS default_from TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS default_from_name TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS allowed_from_names TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];

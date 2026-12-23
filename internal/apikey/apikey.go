@@ -22,19 +22,47 @@ var DefaultScopes = []string{"notifications:send", "templates:read", "templates:
 
 // ServiceKey represents a per-service API key record (never contains the plaintext secret).
 type ServiceKey struct {
-	ID             string     `json:"id"`
-	AppID          string     `json:"app_id"`
-	Name           string     `json:"name,omitempty"`
-	KeyPrefix      string     `json:"key_prefix"`
-	KeyHash        string     `json:"-"` // never serialize hash
-	Scopes         []string   `json:"scopes"`
-	RateLimitRPS   *float64   `json:"rate_limit_rps,omitempty"`
-	RateLimitBurst *int       `json:"rate_limit_burst,omitempty"`
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
-	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
-	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID               string     `json:"id"`
+	AppID            string     `json:"app_id"`
+	Name             string     `json:"name,omitempty"`
+	KeyPrefix        string     `json:"key_prefix"`
+	KeyHash          string     `json:"-"` // never serialize hash
+	Scopes           []string   `json:"scopes"`
+	DefaultFrom      string     `json:"default_from,omitempty"`
+	DefaultFromName  string     `json:"default_from_name,omitempty"`
+	AllowedFromNames []string   `json:"allowed_from_names,omitempty"`
+	RateLimitRPS     *float64   `json:"rate_limit_rps,omitempty"`
+	RateLimitBurst   *int       `json:"rate_limit_burst,omitempty"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+	RevokedAt        *time.Time `json:"revoked_at,omitempty"`
+	LastUsedAt       *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+}
+
+// ResolveSender applies the key's default_from / default_from_name and enforces allowed_from_names if configured.
+func (k ServiceKey) ResolveSender(reqFrom, reqFromName string) (from, fromName string, err error) {
+	from = strings.TrimSpace(reqFrom)
+	if from == "" {
+		from = k.DefaultFrom
+	}
+	fromName = strings.TrimSpace(reqFromName)
+	if fromName == "" {
+		fromName = k.DefaultFromName
+	}
+	if len(k.AllowedFromNames) > 0 && fromName != "" {
+		allowed := false
+		for _, candidate := range k.AllowedFromNames {
+			if candidate == fromName {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return "", "", fmt.Errorf("from_name %q is not permitted for this API key (allowed: %v)", fromName, k.AllowedFromNames)
+		}
+	}
+	return from, fromName, nil
 }
 
 // IsActive reports whether the key is neither revoked nor expired.
@@ -50,21 +78,27 @@ func (k ServiceKey) IsActive(now time.Time) bool {
 
 // CreateInput defines parameters for registering a new service API key.
 type CreateInput struct {
-	AppID          string     `json:"app_id"`
-	Name           string     `json:"name,omitempty"`
-	Scopes         []string   `json:"scopes,omitempty"`
-	RateLimitRPS   *float64   `json:"rate_limit_rps,omitempty"`
-	RateLimitBurst *int       `json:"rate_limit_burst,omitempty"`
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	AppID            string     `json:"app_id"`
+	Name             string     `json:"name,omitempty"`
+	Scopes           []string   `json:"scopes,omitempty"`
+	DefaultFrom      string     `json:"default_from,omitempty"`
+	DefaultFromName  string     `json:"default_from_name,omitempty"`
+	AllowedFromNames []string   `json:"allowed_from_names,omitempty"`
+	RateLimitRPS     *float64   `json:"rate_limit_rps,omitempty"`
+	RateLimitBurst   *int       `json:"rate_limit_burst,omitempty"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
 }
 
 // UpdateInput defines mutable metadata for an existing service API key.
 type UpdateInput struct {
-	Name           string     `json:"name,omitempty"`
-	Scopes         []string   `json:"scopes,omitempty"`
-	RateLimitRPS   *float64   `json:"rate_limit_rps,omitempty"`
-	RateLimitBurst *int       `json:"rate_limit_burst,omitempty"`
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	Name             string     `json:"name,omitempty"`
+	Scopes           []string   `json:"scopes,omitempty"`
+	DefaultFrom      string     `json:"default_from,omitempty"`
+	DefaultFromName  string     `json:"default_from_name,omitempty"`
+	AllowedFromNames []string   `json:"allowed_from_names,omitempty"`
+	RateLimitRPS     *float64   `json:"rate_limit_rps,omitempty"`
+	RateLimitBurst   *int       `json:"rate_limit_burst,omitempty"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
 }
 
 // CreateResult returns the persisted ServiceKey alongside the one-time PlaintextKey.
@@ -128,21 +162,27 @@ func (m *Manager) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		return CreateResult{}, err
 	}
 	scopes := normalizeScopes(in.Scopes)
+	defaultFrom := strings.TrimSpace(in.DefaultFrom)
+	defaultFromName := strings.TrimSpace(in.DefaultFromName)
+	allowedFromNames := normalizeFromNames(in.AllowedFromNames, defaultFromName)
 
 	plaintext, prefix, hash := generateKey()
 	now := time.Now().UTC()
 	rec := ServiceKey{
-		ID:             newKeyID(),
-		AppID:          appID,
-		Name:           strings.TrimSpace(in.Name),
-		KeyPrefix:      prefix,
-		KeyHash:        hash,
-		Scopes:         scopes,
-		RateLimitRPS:   in.RateLimitRPS,
-		RateLimitBurst: in.RateLimitBurst,
-		ExpiresAt:      in.ExpiresAt,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:               newKeyID(),
+		AppID:            appID,
+		Name:             strings.TrimSpace(in.Name),
+		KeyPrefix:        prefix,
+		KeyHash:          hash,
+		Scopes:           scopes,
+		DefaultFrom:      defaultFrom,
+		DefaultFromName:  defaultFromName,
+		AllowedFromNames: allowedFromNames,
+		RateLimitRPS:     in.RateLimitRPS,
+		RateLimitBurst:   in.RateLimitBurst,
+		ExpiresAt:        in.ExpiresAt,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 
 	saved, err := m.store.Create(ctx, rec)
@@ -177,6 +217,11 @@ func (m *Manager) Update(ctx context.Context, id string, in UpdateInput) (Servic
 	if len(in.Scopes) > 0 {
 		in.Scopes = normalizeScopes(in.Scopes)
 	}
+	in.DefaultFrom = strings.TrimSpace(in.DefaultFrom)
+	in.DefaultFromName = strings.TrimSpace(in.DefaultFromName)
+	if len(in.AllowedFromNames) > 0 {
+		in.AllowedFromNames = normalizeFromNames(in.AllowedFromNames, in.DefaultFromName)
+	}
 	updated, err := m.store.Update(ctx, id, in)
 	if err != nil {
 		return ServiceKey{}, err
@@ -203,12 +248,15 @@ func (m *Manager) Rotate(ctx context.Context, id string) (CreateResult, error) {
 	}
 
 	created, err := m.Create(ctx, CreateInput{
-		AppID:          oldKey.AppID,
-		Name:           oldKey.Name,
-		Scopes:         oldKey.Scopes,
-		RateLimitRPS:   oldKey.RateLimitRPS,
-		RateLimitBurst: oldKey.RateLimitBurst,
-		ExpiresAt:      oldKey.ExpiresAt,
+		AppID:            oldKey.AppID,
+		Name:             oldKey.Name,
+		Scopes:           oldKey.Scopes,
+		DefaultFrom:      oldKey.DefaultFrom,
+		DefaultFromName:  oldKey.DefaultFromName,
+		AllowedFromNames: oldKey.AllowedFromNames,
+		RateLimitRPS:     oldKey.RateLimitRPS,
+		RateLimitBurst:   oldKey.RateLimitBurst,
+		ExpiresAt:        oldKey.ExpiresAt,
 	})
 	if err != nil {
 		return CreateResult{}, err
@@ -319,6 +367,27 @@ func validateRateLimit(rps *float64, burst *int) error {
 	return nil
 }
 
+func normalizeFromNames(names []string, defaultName string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(names)+1)
+	out := make([]string, 0, len(names)+1)
+	if defaultName != "" {
+		seen[defaultName] = struct{}{}
+		out = append(out, defaultName)
+	}
+	for _, n := range names {
+		if trimmed := strings.TrimSpace(n); trimmed != "" {
+			if _, ok := seen[trimmed]; !ok {
+				seen[trimmed] = struct{}{}
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
 func normalizeScopes(scopes []string) []string {
 	if len(scopes) == 0 {
 		out := make([]string, len(DefaultScopes))
@@ -409,6 +478,15 @@ func (s *MemoryStore) Update(_ context.Context, id string, in UpdateInput) (Serv
 	}
 	if len(in.Scopes) > 0 {
 		k.Scopes = in.Scopes
+	}
+	if in.DefaultFrom != "" {
+		k.DefaultFrom = in.DefaultFrom
+	}
+	if in.DefaultFromName != "" {
+		k.DefaultFromName = in.DefaultFromName
+	}
+	if len(in.AllowedFromNames) > 0 {
+		k.AllowedFromNames = in.AllowedFromNames
 	}
 	if in.RateLimitRPS != nil {
 		k.RateLimitRPS = in.RateLimitRPS
