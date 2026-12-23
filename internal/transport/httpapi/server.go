@@ -26,9 +26,15 @@ type Server struct {
 }
 
 // NewServer creates an HTTP handler with routes and middleware configured.
-func NewServer(dispatcher *service.Dispatcher, apiKeys []string, log *slog.Logger) *Server {
+func NewServer(dispatcher *service.Dispatcher, apiKeys []string, log *slog.Logger, opts ...ServerOption) *Server {
 	if log == nil {
 		log = slog.Default()
+	}
+	var cfg serverOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 	s := &Server{
 		dispatcher: dispatcher,
@@ -50,9 +56,10 @@ func NewServer(dispatcher *service.Dispatcher, apiKeys []string, log *slog.Logge
 	mux.HandleFunc("POST /api/v1/templates/preview", s.handlePreviewTemplate)
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 
-	// Compose middleware chain: requestID -> recover -> logging -> auth -> mux.
+	// Compose middleware chain: requestID -> recover -> logging -> rateLimit -> auth -> mux.
 	var h http.Handler = mux
 	h = apiKeyAuthMiddleware(apiKeys)(h)
+	h = rateLimitMiddleware(cfg.rateLimiter)(h)
 	h = loggingMiddleware(log)(h)
 	h = recoverMiddleware(log)(h)
 	h = requestIDMiddleware(h)
