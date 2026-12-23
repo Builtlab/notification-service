@@ -6,14 +6,20 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/QuDaMyker/notification-service/internal/audit"
 )
 
 type ctxKey string
 
-const requestIDKey ctxKey = "request_id"
+const (
+	requestIDKey    ctxKey = "request_id"
+	actorKeyHashKey ctxKey = "actor_key_hash"
+)
 
 // RequestIDFromContext returns the request ID stored in ctx, if any.
 func RequestIDFromContext(ctx context.Context) string {
@@ -21,6 +27,31 @@ func RequestIDFromContext(ctx context.Context) string {
 		return v
 	}
 	return ""
+}
+
+// ActorKeyHashFromContext returns the hashed API key fingerprint stored in ctx, if any.
+func ActorKeyHashFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(actorKeyHashKey).(string); ok {
+		return v
+	}
+	return ""
+}
+
+func clientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first, _, _ := strings.Cut(xff, ",")
+		if ip := strings.TrimSpace(first); ip != "" {
+			return ip
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
 }
 
 func requestIDMiddleware(next http.Handler) http.Handler {
@@ -105,7 +136,8 @@ func apiKeyAuthMiddleware(apiKeys []string) func(http.Handler) http.Handler {
 				writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid API key")
 				return
 			}
-			next.ServeHTTP(w, r)
+			ctx := context.WithValue(r.Context(), actorKeyHashKey, audit.HashAPIKey(provided))
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }

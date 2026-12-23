@@ -93,6 +93,7 @@ All `/api/v1/*` routes require `X-API-Key: <key>` or `Authorization: Bearer <key
 | `DELETE` | `/api/v1/templates/{id}` | Delete stored template by ID |
 | `POST` | `/api/v1/templates/preview` | Preview a saved template or inline draft without sending |
 | `GET` | `/api/v1/channels` | List registered channels |
+| `GET` | `/api/v1/audit-logs` | Query immutable audit logs (`?action=&actor_app_id=&resource_type=&resource_id=&outcome=&limit=&offset=`) |
 
 ### Example: Send Template Email
 
