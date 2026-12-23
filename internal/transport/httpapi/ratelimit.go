@@ -12,14 +12,14 @@ import (
 	"github.com/QuDaMyker/notification-service/internal/ratelimit"
 )
 
-// WithRateLimiter attaches an inbound per-caller HTTP rate limiter to the server.
-func WithRateLimiter(l *ratelimit.Limiter) ServerOption {
+// WithRateLimiter attaches an inbound per-caller HTTP rate limiter (in-memory or Redis) to the server.
+func WithRateLimiter(l ratelimit.QuotaLimiter) ServerOption {
 	return func(o *serverOptions) {
 		o.rateLimiter = l
 	}
 }
 
-func rateLimitMiddleware(limiter *ratelimit.Limiter) func(http.Handler) http.Handler {
+func rateLimitMiddleware(limiter ratelimit.QuotaLimiter) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		if limiter == nil {
 			return next
@@ -33,9 +33,9 @@ func rateLimitMiddleware(limiter *ratelimit.Limiter) func(http.Handler) http.Han
 			key := callerRateLimitKey(r)
 			var dec ratelimit.Decision
 			if override, ok := ServiceRateLimitFromContext(r.Context()); ok {
-				dec = limiter.AllowWithQuota(key, override.RPS, override.Burst)
+				dec = limiter.AllowWithQuotaCtx(r.Context(), key, override.RPS, override.Burst)
 			} else {
-				dec = limiter.Allow(key)
+				dec = limiter.AllowCtx(r.Context(), key)
 			}
 
 			if dec.Limit > 0 {

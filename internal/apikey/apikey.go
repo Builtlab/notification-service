@@ -91,11 +91,12 @@ type cacheEntry struct {
 
 // Manager handles key generation, SHA-256 hashing, verification caching, rotation, and revocation.
 type Manager struct {
-	store    Store
-	cacheTTL time.Duration
+	store       Store
+	cacheTTL    time.Duration
+	sharedCache Cache
 
 	mu    sync.RWMutex
-	cache map[string]cacheEntry // keyHash -> cacheEntry
+	cache map[string]cacheEntry // local fallback cache: keyHash -> cacheEntry
 }
 
 // NewManager creates an API key Manager backed by store.
@@ -108,6 +109,13 @@ func NewManager(store Store) *Manager {
 		cacheTTL: 30 * time.Second,
 		cache:    make(map[string]cacheEntry),
 	}
+}
+
+// SetCache attaches an external shared cache (e.g. RedisCache) for multi-replica invalidation.
+func (m *Manager) SetCache(c Cache) {
+	m.mu.Lock()
+	m.sharedCache = c
+	m.mu.Unlock()
 }
 
 // Create registers a new API key bound to in.AppID and returns the plaintext key once.
@@ -173,7 +181,7 @@ func (m *Manager) Update(ctx context.Context, id string, in UpdateInput) (Servic
 	if err != nil {
 		return ServiceKey{}, err
 	}
-	m.evictHash(updated.KeyHash)
+	m.evictHash(ctx, updated.KeyHash)
 	return updated, nil
 }
 
@@ -183,7 +191,7 @@ func (m *Manager) Revoke(ctx context.Context, id string) (ServiceKey, error) {
 	if err != nil {
 		return ServiceKey{}, err
 	}
-	m.evictHash(revoked.KeyHash)
+	m.evictHash(ctx, revoked.KeyHash)
 	return revoked, nil
 }
 
@@ -223,10 +231,20 @@ func (m *Manager) Verify(ctx context.Context, rawKey string) (ServiceKey, bool) 
 	now := time.Now().UTC()
 
 	m.mu.RLock()
-	entry, ok := m.cache[hash]
+	shared := m.sharedCache
 	m.mu.RUnlock()
-	if ok && now.Before(entry.expiresAt) {
-		return entry.key, entry.key.IsActive(now)
+
+	if shared != nil {
+		if cached, ok := shared.Get(ctx, hash); ok {
+			return cached, cached.IsActive(now)
+		}
+	} else {
+		m.mu.RLock()
+		entry, ok := m.cache[hash]
+		m.mu.RUnlock()
+		if ok && now.Before(entry.expiresAt) {
+			return entry.key, entry.key.IsActive(now)
+		}
 	}
 
 	k, found, err := m.store.FindByHash(ctx, hash)
@@ -234,9 +252,13 @@ func (m *Manager) Verify(ctx context.Context, rawKey string) (ServiceKey, bool) 
 		return ServiceKey{}, false
 	}
 
-	m.mu.Lock()
-	m.cache[hash] = cacheEntry{key: k, expiresAt: now.Add(m.cacheTTL)}
-	m.mu.Unlock()
+	if shared != nil {
+		shared.Set(ctx, hash, k, m.cacheTTL)
+	} else {
+		m.mu.Lock()
+		m.cache[hash] = cacheEntry{key: k, expiresAt: now.Add(m.cacheTTL)}
+		m.mu.Unlock()
+	}
 
 	if !k.IsActive(now) {
 		return ServiceKey{}, false
@@ -252,13 +274,17 @@ func (m *Manager) Verify(ctx context.Context, rawKey string) (ServiceKey, bool) 
 	return k, true
 }
 
-func (m *Manager) evictHash(hash string) {
+func (m *Manager) evictHash(ctx context.Context, hash string) {
 	if hash == "" {
 		return
 	}
 	m.mu.Lock()
+	shared := m.sharedCache
 	delete(m.cache, hash)
 	m.mu.Unlock()
+	if shared != nil {
+		shared.Delete(ctx, hash)
+	}
 }
 
 // HashKey computes the full SHA-256 hex digest of a raw API key.

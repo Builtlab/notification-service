@@ -10,6 +10,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/QuDaMyker/notification-service/internal/apikey"
 	"github.com/QuDaMyker/notification-service/internal/audit"
 	"github.com/QuDaMyker/notification-service/internal/channel"
@@ -44,20 +46,43 @@ func run() error {
 		return fmt.Errorf("init template engine: %w", err)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var redisClient *redis.Client
+	cacheDriver := "memory"
+	if cfg.Redis.Addr != "" {
+		rc := redis.NewClient(&redis.Options{
+			Addr:     cfg.Redis.Addr,
+			Password: cfg.Redis.Password,
+			DB:       cfg.Redis.DB,
+		})
+		if err := rc.Ping(ctx).Err(); err != nil {
+			_ = rc.Close()
+			return fmt.Errorf("ping redis %s: %w", cfg.Redis.Addr, err)
+		}
+		defer func() { _ = rc.Close() }()
+		redisClient = rc
+		cacheDriver = "redis"
+	}
+
 	registry := channel.NewRegistry()
 	emailSender, err := buildEmailSender(cfg, log)
 	if err != nil {
 		return err
 	}
-	emailSender = channel.WrapWithRateLimit(emailSender, cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst)
+	if cfg.RateLimit.ProviderRPS > 0 {
+		if redisClient != nil {
+			emailSender = channel.WrapWithLimiter(emailSender, ratelimit.NewRedisLimiter(redisClient, "ntf:rl:provider:", cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst, log))
+		} else {
+			emailSender = channel.WrapWithRateLimit(emailSender, cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst)
+		}
+	}
 	registry.Register(emailSender)
 
 	// Future channels can be wired here once credentials are configured:
 	// registry.Register(fcm.NewSender(...))
 	// registry.Register(sms.NewSender(...))
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	var (
 		store       service.Store
@@ -86,6 +111,9 @@ func run() error {
 	}
 	auditLog := audit.NewLogger(auditStore, log)
 	keyManager := apikey.NewManager(apiKeyStore)
+	if redisClient != nil {
+		keyManager.SetCache(apikey.NewRedisCache(redisClient, "ntf:apikey:"))
+	}
 
 	var (
 		pub         broker.Publisher
@@ -137,7 +165,13 @@ func run() error {
 		httpapi.WithAPIKeyManager(keyManager, cfg.Auth.AdminAPIKeys),
 	}
 	if cfg.RateLimit.Enabled && cfg.RateLimit.RPS > 0 {
-		serverOpts = append(serverOpts, httpapi.WithRateLimiter(ratelimit.New(cfg.RateLimit.RPS, cfg.RateLimit.Burst)))
+		var lim ratelimit.QuotaLimiter
+		if redisClient != nil {
+			lim = ratelimit.NewRedisLimiter(redisClient, "ntf:rl:http:", cfg.RateLimit.RPS, cfg.RateLimit.Burst, log)
+		} else {
+			lim = ratelimit.New(cfg.RateLimit.RPS, cfg.RateLimit.Burst)
+		}
+		serverOpts = append(serverOpts, httpapi.WithRateLimiter(lim))
 	}
 	httpHandler := httpapi.NewServer(
 		dispatcher,
@@ -161,6 +195,7 @@ func run() error {
 			"email_provider", emailSender.Name(),
 			"store_driver", storeDriver,
 			"broker_driver", cfg.Broker.Driver,
+			"cache_driver", cacheDriver,
 			"templates_loaded", len(tmplEngine.List()),
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

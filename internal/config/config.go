@@ -15,6 +15,7 @@ type Config struct {
 	HTTP       HTTPConfig
 	Auth       AuthConfig
 	Database   DatabaseConfig
+	Redis      RedisConfig
 	Email      EmailConfig
 	Cloudflare CloudflareConfig
 	SMTP       SMTPConfig
@@ -27,6 +28,12 @@ type DatabaseConfig struct {
 	URL         string
 	MaxConns    int32
 	AutoMigrate bool
+}
+
+type RedisConfig struct {
+	Addr     string
+	Password string
+	DB       int
 }
 
 type AppConfig struct {
@@ -115,6 +122,11 @@ func Load() (Config, error) {
 			URL:         getEnv("DATABASE_URL", ""),
 			MaxConns:    int32(getInt("DATABASE_MAX_CONNS", 10)),
 			AutoMigrate: getBool("DATABASE_AUTO_MIGRATE", true),
+		},
+		Redis: RedisConfig{
+			Addr:     getEnv("REDIS_ADDR", ""),
+			Password: getEnv("REDIS_PASSWORD", ""),
+			DB:       getInt("REDIS_DB", 0),
 		},
 		Email: EmailConfig{
 			Provider:        strings.ToLower(getEnv("EMAIL_PROVIDER", "log")),

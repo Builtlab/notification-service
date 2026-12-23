@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+// QuotaLimiter is the common interface implemented by both in-memory Limiter and RedisLimiter.
+type QuotaLimiter interface {
+	AllowCtx(ctx context.Context, key string) Decision
+	AllowWithQuotaCtx(ctx context.Context, key string, rps float64, burst int) Decision
+	Wait(ctx context.Context, key string) error
+}
+
 // Decision reports the outcome of a rate limit check for a key.
 type Decision struct {
 	Allowed    bool
@@ -50,6 +57,16 @@ func New(rps float64, burst int) *Limiter {
 		buckets:  make(map[string]*bucket),
 		lastTrim: time.Now(),
 	}
+}
+
+// AllowCtx implements QuotaLimiter using the limiter's default quota.
+func (l *Limiter) AllowCtx(_ context.Context, key string) Decision {
+	return l.Allow(key)
+}
+
+// AllowWithQuotaCtx implements QuotaLimiter with a custom per-service quota.
+func (l *Limiter) AllowWithQuotaCtx(_ context.Context, key string, rps float64, burst int) Decision {
+	return l.AllowWithQuota(key, rps, burst)
 }
 
 // Allow checks and consumes 1 token for key immediately using the limiter's default quota.

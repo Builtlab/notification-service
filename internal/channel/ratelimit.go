@@ -12,17 +12,25 @@ import (
 // to avoid triggering provider 429 rate limits during traffic spikes.
 type RateLimitedSender struct {
 	inner   Sender
-	limiter *ratelimit.Limiter
+	limiter ratelimit.QuotaLimiter
 }
 
-// WrapWithRateLimit wraps inner with a limiter when rps > 0; otherwise returns inner unchanged.
+// WrapWithRateLimit wraps inner with a local limiter when rps > 0; otherwise returns inner unchanged.
 func WrapWithRateLimit(inner Sender, rps float64, burst int) Sender {
 	if rps <= 0 {
 		return inner
 	}
+	return WrapWithLimiter(inner, ratelimit.New(rps, burst))
+}
+
+// WrapWithLimiter wraps inner with a custom QuotaLimiter (in-memory or Redis).
+func WrapWithLimiter(inner Sender, limiter ratelimit.QuotaLimiter) Sender {
+	if limiter == nil {
+		return inner
+	}
 	return &RateLimitedSender{
 		inner:   inner,
-		limiter: ratelimit.New(rps, burst),
+		limiter: limiter,
 	}
 }
 
