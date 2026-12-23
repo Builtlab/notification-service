@@ -94,6 +94,12 @@ All `/api/v1/*` routes require `X-API-Key: <key>` or `Authorization: Bearer <key
 | `POST` | `/api/v1/templates/preview` | Preview a saved template or inline draft without sending |
 | `GET` | `/api/v1/channels` | List registered channels |
 | `GET` | `/api/v1/audit-logs` | Query immutable audit logs (`?trace_id=&action=&actor_app_id=&resource_type=&resource_id=&outcome=&limit=&offset=`) |
+| `POST` | `/api/v1/admin/api-keys` | Register a per-service API key bound to `app_id` (requires `ADMIN_API_KEYS`; returns plaintext key once) |
+| `GET` | `/api/v1/admin/api-keys` | List registered service API keys (`?app_id=`) |
+| `GET` | `/api/v1/admin/api-keys/{id}` | Get service API key metadata |
+| `PUT` | `/api/v1/admin/api-keys/{id}` | Update service API key name/scopes/expiration |
+| `POST` | `/api/v1/admin/api-keys/{id}/rotate` | Rotate key (creates new key and revokes old key) |
+| `DELETE` | `/api/v1/admin/api-keys/{id}` | Revoke service API key immediately |
 
 ### Example: Send Template Email
 

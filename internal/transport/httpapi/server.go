@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/QuDaMyker/notification-service/internal/apikey"
 	"github.com/QuDaMyker/notification-service/internal/audit"
 	"github.com/QuDaMyker/notification-service/internal/domain"
 	"github.com/QuDaMyker/notification-service/internal/service"
@@ -23,21 +24,29 @@ const (
 type Server struct {
 	dispatcher *service.Dispatcher
 	auditLog   *audit.Logger
+	keyManager *apikey.Manager
 	log        *slog.Logger
 	handler    http.Handler
 }
 
 // NewServer creates an HTTP handler with routes and middleware configured.
-func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys []string, log *slog.Logger) *Server {
+func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys []string, log *slog.Logger, opts ...ServerOption) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
 	if auditLog == nil {
 		auditLog = audit.NewLogger(nil, log)
 	}
+	var cfg serverOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	s := &Server{
 		dispatcher: dispatcher,
 		auditLog:   auditLog,
+		keyManager: cfg.keyManager,
 		log:        log,
 	}
 
@@ -56,10 +65,16 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 	mux.HandleFunc("POST /api/v1/templates/preview", s.handlePreviewTemplate)
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 	mux.HandleFunc("GET /api/v1/audit-logs", s.handleListAuditLogs)
+	mux.HandleFunc("POST /api/v1/admin/api-keys", s.handleCreateAPIKey)
+	mux.HandleFunc("GET /api/v1/admin/api-keys", s.handleListAPIKeys)
+	mux.HandleFunc("GET /api/v1/admin/api-keys/{id}", s.handleGetAPIKey)
+	mux.HandleFunc("PUT /api/v1/admin/api-keys/{id}", s.handleUpdateAPIKey)
+	mux.HandleFunc("POST /api/v1/admin/api-keys/{id}/rotate", s.handleRotateAPIKey)
+	mux.HandleFunc("DELETE /api/v1/admin/api-keys/{id}", s.handleRevokeAPIKey)
 
 	// Compose middleware chain: requestID -> recover -> logging -> audit -> auth -> mux.
 	var h http.Handler = mux
-	h = apiKeyAuthMiddleware(apiKeys)(h)
+	h = apiKeyAuthMiddleware(apiKeys, cfg.adminKeys, cfg.keyManager)(h)
 	h = s.auditRequestMiddleware(h)
 	h = loggingMiddleware(log)(h)
 	h = recoverMiddleware(log)(h)
@@ -98,7 +113,9 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	if n.IdempotencyKey == "" {
 		n.IdempotencyKey = strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
 	}
-	if n.AppID == "" {
+	if boundApp := AuthenticatedAppIDFromContext(r.Context()); boundApp != "" {
+		n.AppID = boundApp
+	} else if n.AppID == "" {
 		n.AppID = strings.TrimSpace(r.Header.Get("X-App-ID"))
 	}
 	if n.TraceID == "" {
@@ -152,10 +169,16 @@ func (s *Server) handleSendBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	boundApp := AuthenticatedAppIDFromContext(r.Context())
 	appID := strings.TrimSpace(r.Header.Get("X-App-ID"))
+	if boundApp != "" {
+		appID = boundApp
+	}
 	traceID := TraceIDFromContext(r.Context())
 	for i := range req.Notifications {
-		if req.Notifications[i].AppID == "" {
+		if boundApp != "" {
+			req.Notifications[i].AppID = boundApp
+		} else if req.Notifications[i].AppID == "" {
 			req.Notifications[i].AppID = appID
 		}
 		if req.Notifications[i].TraceID == "" {

@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/QuDaMyker/notification-service/internal/apikey"
 	"github.com/QuDaMyker/notification-service/internal/audit"
 	"github.com/QuDaMyker/notification-service/internal/channel"
 	"github.com/QuDaMyker/notification-service/internal/config"
@@ -60,6 +61,7 @@ func run() error {
 		store       service.Store
 		pgStore     *postgres.Store
 		auditStore  audit.Store
+		apiKeyStore apikey.Store
 		storeDriver = "memory"
 	)
 	if cfg.Database.URL != "" {
@@ -73,12 +75,15 @@ func run() error {
 		storeDriver = "postgres"
 		tmplEngine.SetStore(postgres.NewTemplateStore(pgStore.Pool()))
 		auditStore = postgres.NewAuditStore(pgStore.Pool())
+		apiKeyStore = postgres.NewAPIKeyStore(pgStore.Pool())
 	} else {
 		store = service.NewMemoryStore(cfg.Broker.IdempotencyTTL)
 		tmplEngine.SetStore(template.NewMemoryStore())
 		auditStore = audit.NewMemoryStore()
+		apiKeyStore = apikey.NewMemoryStore()
 	}
 	auditLog := audit.NewLogger(auditStore, log)
+	keyManager := apikey.NewManager(apiKeyStore)
 
 	var (
 		pub         broker.Publisher
@@ -126,7 +131,13 @@ func run() error {
 		return fmt.Errorf("start broker: %w", err)
 	}
 
-	httpHandler := httpapi.NewServer(dispatcher, auditLog, cfg.Auth.APIKeys, log)
+	httpHandler := httpapi.NewServer(
+		dispatcher,
+		auditLog,
+		cfg.Auth.APIKeys,
+		log,
+		httpapi.WithAPIKeyManager(keyManager, cfg.Auth.AdminAPIKeys),
+	)
 	httpServer := &http.Server{
 		Addr:         cfg.HTTP.Addr,
 		Handler:      httpHandler,
