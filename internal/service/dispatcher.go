@@ -303,6 +303,21 @@ func (d *Dispatcher) ListNotifications(ctx context.Context, filter ListFilter) (
 	return d.store.List(ctx, filter)
 }
 
+// ListAttempts returns delivery attempts for a given notification ID.
+func (d *Dispatcher) ListAttempts(ctx context.Context, notificationID string) ([]DeliveryAttempt, error) {
+	return d.store.ListAttempts(ctx, notificationID)
+}
+
+// GetMetrics returns aggregated dashboard metrics for the given duration window.
+func (d *Dispatcher) GetMetrics(ctx context.Context, windowName string, window time.Duration) (MetricsReport, error) {
+	report, err := d.store.GetMetrics(ctx, window)
+	if err != nil {
+		return MetricsReport{}, err
+	}
+	report.Window = windowName
+	return report, nil
+}
+
 // PingStore checks persistence backend health.
 func (d *Dispatcher) PingStore(ctx context.Context) error {
 	return d.store.Ping(ctx)
