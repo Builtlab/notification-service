@@ -18,6 +18,7 @@ type Config struct {
 	Redis      RedisConfig
 	Email      EmailConfig
 	Cloudflare CloudflareConfig
+	Resend     ResendConfig
 	SMTP       SMTPConfig
 	Templates  TemplatesConfig
 	Broker     BrokerConfig
@@ -63,6 +64,12 @@ type EmailConfig struct {
 type CloudflareConfig struct {
 	AccountID   string
 	APIToken    string
+	BaseURL     string
+	HTTPTimeout time.Duration
+}
+
+type ResendConfig struct {
+	APIKey      string
 	BaseURL     string
 	HTTPTimeout time.Duration
 }
@@ -139,6 +146,11 @@ func Load() (Config, error) {
 			BaseURL:     strings.TrimRight(getEnv("CLOUDFLARE_API_BASE_URL", "https://api.cloudflare.com/client/v4"), "/"),
 			HTTPTimeout: getDuration("CLOUDFLARE_HTTP_TIMEOUT", 10*time.Second),
 		},
+		Resend: ResendConfig{
+			APIKey:      getEnv("RESEND_API_KEY", ""),
+			BaseURL:     strings.TrimRight(getEnv("RESEND_API_BASE_URL", "https://api.resend.com"), "/"),
+			HTTPTimeout: getDuration("RESEND_HTTP_TIMEOUT", 10*time.Second),
+		},
 		SMTP: SMTPConfig{
 			Host:     getEnv("SMTP_HOST", "smtp.mx.cloudflare.net"),
 			Port:     getInt("SMTP_PORT", 465),
@@ -187,6 +199,10 @@ func (c Config) Validate() error {
 		if c.Cloudflare.APIToken == "" {
 			return fmt.Errorf("CLOUDFLARE_API_TOKEN is required when EMAIL_PROVIDER=cloudflare")
 		}
+	case "resend":
+		if c.Resend.APIKey == "" {
+			return fmt.Errorf("RESEND_API_KEY is required when EMAIL_PROVIDER=resend")
+		}
 	case "smtp":
 		if c.SMTP.Host == "" {
 			return fmt.Errorf("SMTP_HOST is required when EMAIL_PROVIDER=smtp")
@@ -202,7 +218,7 @@ func (c Config) Validate() error {
 	case "log":
 		// Dry-run logger provider requires no credentials.
 	default:
-		return fmt.Errorf("unsupported EMAIL_PROVIDER %q (allowed: cloudflare, smtp, log)", c.Email.Provider)
+		return fmt.Errorf("unsupported EMAIL_PROVIDER %q (allowed: cloudflare, resend, smtp, log)", c.Email.Provider)
 	}
 
 	if c.App.Env == "production" && len(c.Auth.APIKeys) == 0 {
