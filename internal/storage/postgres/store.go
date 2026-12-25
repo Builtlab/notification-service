@@ -307,6 +307,189 @@ func (s *Store) RecordAttempt(ctx context.Context, a service.DeliveryAttempt) er
 	return err
 }
 
+// ListAttempts returns all recorded delivery attempts for a notification, ordered by attempt number.
+func (s *Store) ListAttempts(ctx context.Context, notificationID string) ([]service.DeliveryAttempt, error) {
+	const q = `
+		SELECT notification_id, attempt_number, provider, status,
+		       status_code, retryable, error, duration_ms, created_at
+		FROM notification_attempts
+		WHERE notification_id = $1
+		ORDER BY attempt_number ASC, id ASC
+	`
+	rows, err := s.pool.Query(ctx, q, notificationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]service.DeliveryAttempt, 0)
+	for rows.Next() {
+		var a service.DeliveryAttempt
+		var status string
+		if err := rows.Scan(
+			&a.NotificationID, &a.AttemptNumber, &a.Provider, &status,
+			&a.StatusCode, &a.Retryable, &a.Error, &a.DurationMs, &a.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		a.Status = domain.Status(status)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// GetMetrics aggregates dashboard KPIs, breakdowns, timeseries, and River queue stats for the given window.
+func (s *Store) GetMetrics(ctx context.Context, window time.Duration) (service.MetricsReport, error) {
+	now := time.Now().UTC()
+	cutoff := now.Add(-window)
+	truncUnit := "day"
+	if window <= 48*time.Hour {
+		truncUnit = "hour"
+	}
+
+	report := service.MetricsReport{
+		GeneratedAt: now,
+		ByChannel:   make([]service.ChannelMetric, 0),
+		ByApp:       make([]service.AppMetric, 0),
+		Timeseries:  make([]service.TimeBucketMetric, 0),
+	}
+
+	// 1. Summary counts from notifications
+	if err := s.pool.QueryRow(ctx, `
+		SELECT
+			COUNT(*)::bigint,
+			COUNT(*) FILTER (WHERE status = 'sent')::bigint,
+			COUNT(*) FILTER (WHERE status = 'failed')::bigint,
+			COUNT(*) FILTER (WHERE status = 'queued')::bigint,
+			COUNT(*) FILTER (WHERE status = 'sending')::bigint
+		FROM notifications
+		WHERE created_at >= $1
+	`, cutoff).Scan(
+		&report.Summary.Total,
+		&report.Summary.Sent,
+		&report.Summary.Failed,
+		&report.Summary.Queued,
+		&report.Summary.Sending,
+	); err != nil {
+		return report, err
+	}
+	if done := report.Summary.Sent + report.Summary.Failed; done > 0 {
+		report.Summary.SuccessRate = float64(report.Summary.Sent) * 100 / float64(done)
+	}
+
+	// 2. Average attempt latency
+	_ = s.pool.QueryRow(ctx, `
+		SELECT COALESCE(AVG(duration_ms), 0)::double precision
+		FROM notification_attempts
+		WHERE created_at >= $1
+	`, cutoff).Scan(&report.Summary.AvgLatencyMs)
+
+	// 3. Active API keys & total templates
+	_ = s.pool.QueryRow(ctx, `
+		SELECT COUNT(*)::bigint
+		FROM service_api_keys
+		WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
+	`).Scan(&report.Summary.ActiveAPIKeys)
+
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*)::bigint FROM templates`).Scan(&report.Summary.TotalTemplates)
+
+	// 4. Breakdown by channel
+	if rows, err := s.pool.Query(ctx, `
+		SELECT channel,
+		       COUNT(*)::bigint,
+		       COUNT(*) FILTER (WHERE status = 'sent')::bigint,
+		       COUNT(*) FILTER (WHERE status = 'failed')::bigint
+		FROM notifications
+		WHERE created_at >= $1
+		GROUP BY channel
+		ORDER BY COUNT(*) DESC
+	`, cutoff); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var cm service.ChannelMetric
+			var ch string
+			if err := rows.Scan(&ch, &cm.Total, &cm.Sent, &cm.Failed); err == nil {
+				cm.Channel = domain.Channel(ch)
+				report.ByChannel = append(report.ByChannel, cm)
+			}
+		}
+	}
+
+	// 5. Breakdown by app_id
+	if rows, err := s.pool.Query(ctx, `
+		SELECT COALESCE(NULLIF(app_id, ''), 'unknown') AS app,
+		       COUNT(*)::bigint,
+		       COUNT(*) FILTER (WHERE status = 'sent')::bigint,
+		       COUNT(*) FILTER (WHERE status = 'failed')::bigint
+		FROM notifications
+		WHERE created_at >= $1
+		GROUP BY app
+		ORDER BY COUNT(*) DESC
+		LIMIT 20
+	`, cutoff); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var am service.AppMetric
+			if err := rows.Scan(&am.AppID, &am.Total, &am.Sent, &am.Failed); err == nil {
+				report.ByApp = append(report.ByApp, am)
+			}
+		}
+	}
+
+	// 6. Timeseries buckets
+	if rows, err := s.pool.Query(ctx, `
+		SELECT date_trunc($1, created_at) AS bucket,
+		       COUNT(*)::bigint,
+		       COUNT(*) FILTER (WHERE status = 'sent')::bigint,
+		       COUNT(*) FILTER (WHERE status = 'failed')::bigint
+		FROM notifications
+		WHERE created_at >= $2
+		GROUP BY bucket
+		ORDER BY bucket ASC
+	`, truncUnit, cutoff); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var tb service.TimeBucketMetric
+			if err := rows.Scan(&tb.Bucket, &tb.Total, &tb.Sent, &tb.Failed); err == nil {
+				report.Timeseries = append(report.Timeseries, tb)
+			}
+		}
+	}
+
+	// 7. River queue state counts (best-effort; river_job exists when BROKER_DRIVER=river)
+	if rows, err := s.pool.Query(ctx, `
+		SELECT state::text, COUNT(*)::bigint
+		FROM river_job
+		GROUP BY state
+	`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var st string
+			var cnt int64
+			if err := rows.Scan(&st, &cnt); err == nil {
+				switch st {
+				case "available":
+					report.Queue.Available = cnt
+				case "scheduled":
+					report.Queue.Scheduled = cnt
+				case "running":
+					report.Queue.Running = cnt
+				case "retryable":
+					report.Queue.Retryable = cnt
+				case "completed":
+					report.Queue.Completed = cnt
+				case "discarded":
+					report.Queue.Discarded = cnt
+				case "cancelled":
+					report.Queue.Cancelled = cnt
+				}
+			}
+		}
+	}
+
+	return report, nil
+}
+
 // GetByID retrieves a notification's latest status by ID.
 func (s *Store) GetByID(ctx context.Context, id string) (domain.SendResult, bool, error) {
 	const q = `

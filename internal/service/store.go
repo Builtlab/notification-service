@@ -28,15 +28,70 @@ type NotificationRecord struct {
 
 // DeliveryAttempt records an individual provider send attempt for audit and debugging.
 type DeliveryAttempt struct {
-	NotificationID string
-	AttemptNumber  int
-	Provider       string
-	Status         domain.Status
-	StatusCode     int
-	Retryable      bool
-	Error          string
-	DurationMs     int64
-	CreatedAt      time.Time
+	NotificationID string        `json:"notification_id"`
+	AttemptNumber  int           `json:"attempt_number"`
+	Provider       string        `json:"provider"`
+	Status         domain.Status `json:"status"`
+	StatusCode     int           `json:"status_code"`
+	Retryable      bool          `json:"retryable"`
+	Error          string        `json:"error,omitempty"`
+	DurationMs     int64         `json:"duration_ms"`
+	CreatedAt      time.Time     `json:"created_at"`
+}
+
+// MetricsSummary holds top-level dashboard KPIs for a time window.
+type MetricsSummary struct {
+	Total          int64   `json:"total"`
+	Sent           int64   `json:"sent"`
+	Failed         int64   `json:"failed"`
+	Queued         int64   `json:"queued"`
+	Sending        int64   `json:"sending"`
+	SuccessRate    float64 `json:"success_rate"`
+	AvgLatencyMs   float64 `json:"avg_latency_ms"`
+	ActiveAPIKeys  int64   `json:"active_api_keys"`
+	TotalTemplates int64   `json:"total_templates"`
+}
+
+type ChannelMetric struct {
+	Channel domain.Channel `json:"channel"`
+	Total   int64          `json:"total"`
+	Sent    int64          `json:"sent"`
+	Failed  int64          `json:"failed"`
+}
+
+type AppMetric struct {
+	AppID  string `json:"app_id"`
+	Total  int64  `json:"total"`
+	Sent   int64  `json:"sent"`
+	Failed int64  `json:"failed"`
+}
+
+type TimeBucketMetric struct {
+	Bucket time.Time `json:"bucket"`
+	Total  int64     `json:"total"`
+	Sent   int64     `json:"sent"`
+	Failed int64     `json:"failed"`
+}
+
+type QueueMetrics struct {
+	Available int64 `json:"available"`
+	Scheduled int64 `json:"scheduled"`
+	Running   int64 `json:"running"`
+	Retryable int64 `json:"retryable"`
+	Completed int64 `json:"completed"`
+	Discarded int64 `json:"discarded"`
+	Cancelled int64 `json:"cancelled"`
+}
+
+// MetricsReport is returned by GET /api/v1/admin/metrics.
+type MetricsReport struct {
+	Window      string             `json:"window"`
+	GeneratedAt time.Time          `json:"generated_at"`
+	Summary     MetricsSummary     `json:"summary"`
+	ByChannel   []ChannelMetric    `json:"by_channel"`
+	ByApp       []AppMetric        `json:"by_app"`
+	Timeseries  []TimeBucketMetric `json:"timeseries"`
+	Queue       QueueMetrics       `json:"queue"`
 }
 
 // ListFilter filters notification history queries.
@@ -73,9 +128,11 @@ type NotificationSummary struct {
 type Store interface {
 	Save(ctx context.Context, rec NotificationRecord) error
 	RecordAttempt(ctx context.Context, attempt DeliveryAttempt) error
+	ListAttempts(ctx context.Context, notificationID string) ([]DeliveryAttempt, error)
 	GetByID(ctx context.Context, id string) (domain.SendResult, bool, error)
 	GetByIdempotencyKey(ctx context.Context, key string) (domain.SendResult, bool, error)
 	List(ctx context.Context, filter ListFilter) ([]NotificationSummary, error)
+	GetMetrics(ctx context.Context, window time.Duration) (MetricsReport, error)
 	Ping(ctx context.Context) error
 }
 
@@ -86,10 +143,11 @@ type storeEntry struct {
 
 // MemoryStore is a concurrency-safe in-memory store with TTL expiration.
 type MemoryStore struct {
-	mu      sync.RWMutex
-	ttl     time.Duration
-	byID    map[string]storeEntry
-	byIdemp map[string]string // idempotencyKey -> notificationID
+	mu       sync.RWMutex
+	ttl      time.Duration
+	byID     map[string]storeEntry
+	byIdemp  map[string]string // idempotencyKey -> notificationID
+	attempts map[string][]DeliveryAttempt
 }
 
 func NewMemoryStore(ttl time.Duration) *MemoryStore {
@@ -97,9 +155,10 @@ func NewMemoryStore(ttl time.Duration) *MemoryStore {
 		ttl = 24 * time.Hour
 	}
 	return &MemoryStore{
-		ttl:     ttl,
-		byID:    make(map[string]storeEntry),
-		byIdemp: make(map[string]string),
+		ttl:      ttl,
+		byID:     make(map[string]storeEntry),
+		byIdemp:  make(map[string]string),
+		attempts: make(map[string][]DeliveryAttempt),
 	}
 }
 
@@ -118,8 +177,104 @@ func (s *MemoryStore) Save(_ context.Context, rec NotificationRecord) error {
 	return nil
 }
 
-func (s *MemoryStore) RecordAttempt(_ context.Context, _ DeliveryAttempt) error {
+func (s *MemoryStore) RecordAttempt(_ context.Context, a DeliveryAttempt) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attempts[a.NotificationID] = append(s.attempts[a.NotificationID], a)
 	return nil
+}
+
+func (s *MemoryStore) ListAttempts(_ context.Context, notificationID string) ([]DeliveryAttempt, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	list := s.attempts[notificationID]
+	out := make([]DeliveryAttempt, len(list))
+	copy(out, list)
+	return out, nil
+}
+
+func (s *MemoryStore) GetMetrics(_ context.Context, window time.Duration) (MetricsReport, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	now := time.Now().UTC()
+	cutoff := now.Add(-window)
+	report := MetricsReport{
+		GeneratedAt: now,
+		ByChannel:   []ChannelMetric{},
+		ByApp:       []AppMetric{},
+		Timeseries:  []TimeBucketMetric{},
+	}
+
+	chMap := map[domain.Channel]*ChannelMetric{}
+	appMap := map[string]*AppMetric{}
+	var latencySum int64
+	var latencyCount int64
+
+	for _, entry := range s.byID {
+		if now.After(entry.expiresAt) || entry.record.Result.CreatedAt.Before(cutoff) {
+			continue
+		}
+		res := entry.record.Result
+		report.Summary.Total++
+		switch res.Status {
+		case domain.StatusSent:
+			report.Summary.Sent++
+		case domain.StatusFailed:
+			report.Summary.Failed++
+		case domain.StatusQueued:
+			report.Summary.Queued++
+		case domain.StatusSending:
+			report.Summary.Sending++
+		}
+
+		cm, ok := chMap[res.Channel]
+		if !ok {
+			cm = &ChannelMetric{Channel: res.Channel}
+			chMap[res.Channel] = cm
+		}
+		cm.Total++
+		if res.Status == domain.StatusSent {
+			cm.Sent++
+		} else if res.Status == domain.StatusFailed {
+			cm.Failed++
+		}
+
+		appID := entry.record.AppID
+		if appID == "" {
+			appID = "unknown"
+		}
+		am, ok := appMap[appID]
+		if !ok {
+			am = &AppMetric{AppID: appID}
+			appMap[appID] = am
+		}
+		am.Total++
+		if res.Status == domain.StatusSent {
+			am.Sent++
+		} else if res.Status == domain.StatusFailed {
+			am.Failed++
+		}
+
+		for _, a := range s.attempts[res.NotificationID] {
+			latencySum += a.DurationMs
+			latencyCount++
+		}
+	}
+
+	if done := report.Summary.Sent + report.Summary.Failed; done > 0 {
+		report.Summary.SuccessRate = float64(report.Summary.Sent) * 100 / float64(done)
+	}
+	if latencyCount > 0 {
+		report.Summary.AvgLatencyMs = float64(latencySum) / float64(latencyCount)
+	}
+	for _, cm := range chMap {
+		report.ByChannel = append(report.ByChannel, *cm)
+	}
+	for _, am := range appMap {
+		report.ByApp = append(report.ByApp, *am)
+	}
+	return report, nil
 }
 
 func (s *MemoryStore) GetByID(_ context.Context, id string) (domain.SendResult, bool, error) {

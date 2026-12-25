@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuDaMyker/notification-service/internal/apikey"
 	"github.com/QuDaMyker/notification-service/internal/audit"
@@ -57,6 +58,7 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 	mux.HandleFunc("POST /api/v1/notifications/batch", s.handleSendBatch)
 	mux.HandleFunc("GET /api/v1/notifications", s.handleListNotifications)
 	mux.HandleFunc("GET /api/v1/notifications/{id}", s.handleGetStatus)
+	mux.HandleFunc("GET /api/v1/notifications/{id}/attempts", s.handleListAttempts)
 	mux.HandleFunc("GET /api/v1/templates", s.handleListTemplates)
 	mux.HandleFunc("POST /api/v1/templates", s.handleCreateOrUpsertTemplate)
 	mux.HandleFunc("GET /api/v1/templates/{id}", s.handleGetTemplate)
@@ -65,6 +67,7 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 	mux.HandleFunc("POST /api/v1/templates/preview", s.handlePreviewTemplate)
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 	mux.HandleFunc("GET /api/v1/audit-logs", s.handleListAuditLogs)
+	mux.HandleFunc("GET /api/v1/admin/metrics", s.handleGetMetrics)
 	mux.HandleFunc("POST /api/v1/admin/api-keys", s.handleCreateAPIKey)
 	mux.HandleFunc("GET /api/v1/admin/api-keys", s.handleListAPIKeys)
 	mux.HandleFunc("GET /api/v1/admin/api-keys/{id}", s.handleGetAPIKey)
@@ -289,6 +292,52 @@ func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListAttempts(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_INPUT", "notification id is required")
+		return
+	}
+	attempts, err := s.dispatcher.ListAttempts(r.Context(), id)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "LIST_ATTEMPTS_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":    len(attempts),
+		"attempts": attempts,
+	})
+}
+
+func (s *Server) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
+	windowParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("window")))
+	var (
+		windowName string
+		windowDur  time.Duration
+	)
+	switch windowParam {
+	case "", "24h":
+		windowName = "24h"
+		windowDur = 24 * time.Hour
+	case "7d":
+		windowName = "7d"
+		windowDur = 7 * 24 * time.Hour
+	case "30d":
+		windowName = "30d"
+		windowDur = 30 * 24 * time.Hour
+	default:
+		writeError(w, r, http.StatusBadRequest, "INVALID_INPUT", "window must be one of: 24h, 7d, 30d")
+		return
+	}
+
+	report, err := s.dispatcher.GetMetrics(r.Context(), windowName, windowDur)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "METRICS_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 func (s *Server) handleListChannels(w http.ResponseWriter, _ *http.Request) {

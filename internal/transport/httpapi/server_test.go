@@ -170,4 +170,29 @@ func TestHTTPAPI_SendSyncAndAsyncAndPreview(t *testing.T) {
 	if listResp.Count < 2 {
 		t.Fatalf("expected at least 2 notifications in history, got %d", listResp.Count)
 	}
+
+	// 6. List delivery attempts for sync notification
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/notifications/"+syncRes.NotificationID+"/attempts", nil)
+	req.Header.Set("X-API-Key", "secret-123")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /attempts = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Get admin metrics
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/metrics?window=24h", nil)
+	req.Header.Set("X-API-Key", "secret-123")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/admin/metrics = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var metrics service.MetricsReport
+	if err := json.Unmarshal(rec.Body.Bytes(), &metrics); err != nil {
+		t.Fatalf("unmarshal metrics: %v", err)
+	}
+	if metrics.Window != "24h" || metrics.Summary.Total < 2 || metrics.Summary.Sent < 2 {
+		t.Fatalf("unexpected metrics summary: %+v", metrics.Summary)
+	}
 }
