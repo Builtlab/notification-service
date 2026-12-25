@@ -238,6 +238,14 @@ func buildEmailSender(cfg config.Config, log *slog.Logger) (channel.Sender, erro
 			DefaultFrom: cfg.Email.DefaultFrom,
 			DefaultName: cfg.Email.DefaultFromName,
 		}), nil
+	case "resend":
+		return emailprovider.NewResendSender(emailprovider.ResendConfig{
+			APIKey:      cfg.Resend.APIKey,
+			BaseURL:     cfg.Resend.BaseURL,
+			HTTPTimeout: cfg.Resend.HTTPTimeout,
+			DefaultFrom: cfg.Email.DefaultFrom,
+			DefaultName: cfg.Email.DefaultFromName,
+		}), nil
 	case "smtp":
 		return emailprovider.NewSMTPSender(emailprovider.SMTPConfig{
 			Host:        cfg.SMTP.Host,

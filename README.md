@@ -5,9 +5,10 @@ Centralized, extensible notification microservice written in Go (stdlib-first, z
 ## Features
 
 - **Multi-Channel Architecture**: Registry-based `channel.Sender` abstraction (`email` ready out of the box; extension points in `internal/provider/fcm` and `internal/provider/sms`).
-- **Cloudflare Email Service (REST API + SMTP)**:
-  - **Recommended**: `EMAIL_PROVIDER=cloudflare` (REST API `POST /accounts/{account_id}/email/sending/send` with `Authorization: Bearer <API_TOKEN>`).
-  - **Fallback / Local Dev**: `EMAIL_PROVIDER=smtp` (supports Cloudflare SMTP implicit TLS on port `465`, STARTTLS on `587`, and plain SMTP for local Mailpit on `1025`).
+- **Email Providers (Cloudflare, Resend, SMTP, Log)**:
+  - **Cloudflare Email Service**: `EMAIL_PROVIDER=cloudflare` (`POST /accounts/{account_id}/email/sending/send`).
+  - **Resend REST API**: `EMAIL_PROVIDER=resend` (`POST https://api.resend.com/emails` with `RESEND_API_KEY`, free 3,000 emails/month).
+  - **SMTP**: `EMAIL_PROVIDER=smtp` (Cloudflare implicit TLS 465, Brevo/SES STARTTLS 587, or local Mailpit 1025).
   - **Dry-run**: `EMAIL_PROVIDER=log` for zero-credential development.
 - **PostgreSQL Persistence (`pgx/v5`)**: Auto-migrates `notifications` & `notification_attempts` tables, durable idempotency keys, delivery audit logs, and history query API (`GET /api/v1/notifications`). Falls back to in-memory store when `DATABASE_URL` is empty.
 - **River Job Queue (`riverqueue/river`)**: PostgreSQL-backed durable async queue (`BROKER_DRIVER=river`) with per-channel queues (`email`, `fcm`, `sms`), scheduled delivery (`scheduled_at`), non-blocking exponential backoff retries, and instant cancellation of permanent errors (`river.JobCancel`). Falls back to in-memory worker pool when `BROKER_DRIVER=memory`.
