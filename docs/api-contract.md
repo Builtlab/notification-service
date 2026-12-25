@@ -1,4 +1,4 @@
-# Notification Service — API Contract (`v1.1.0`)
+# Notification Service — API Contract (`v1.2.0`)
 
 Tài liệu đặc tả giao tiếp HTTP REST API dành cho các service nội bộ và public tích hợp với `notification-service`.
 
@@ -143,15 +143,16 @@ Hỗ trợ 2 chế độ:
 {
   "notification_id": "ntf_9f2a1c4b8e7d6a5c3b2a1098",
   "channel": "email",
-  "provider": "cloudflare_api",
-  "provider_message_id": "cf-msg-123",
+  "provider": "resend_api",
+  "provider_message_id": "re_msg_123",
   "status": "queued",
   "attempts": 0,
+  "idempotent_replay": false,
   "created_at": "2026-12-24T01:00:00Z",
   "updated_at": "2026-12-24T01:00:00Z"
 }
 ```
-*(Giá trị `status`: `queued` | `sending` | `sent` | `failed`.)*
+*(Giá trị `status`: `queued` | `sending` | `sent` | `failed`; `provider`: `resend_api` | `cloudflare_api` | `smtp` | `log`; `idempotent_replay`: chỉ xuất hiện với giá trị `true` khi request trùng `idempotency_key` trả về kết quả đã lưu.)*
 
 ---
 

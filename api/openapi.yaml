@@ -1,11 +1,12 @@
 openapi: 3.1.0
 info:
   title: Notification Service API
-  version: 1.1.0
+  version: 1.2.0
   description: >
     Centralized multi-channel notification microservice (Go + PostgreSQL + River + Redis).
-    Supports Cloudflare Email API / SMTP, multi-app template CRUD (multipart & JSON),
-    distributed per-service rate limiting, service API key management, and immutable audit logs with trace_id.
+    Supports Resend REST API / Cloudflare Email API / SMTP, multi-app template CRUD (multipart & JSON),
+    distributed per-service rate limiting, service API key management with multi-brand sender support,
+    and immutable audit logs with trace_id.
 servers:
   - url: http://localhost:8080
     description: Local development
@@ -621,11 +622,12 @@ components:
       properties:
         notification_id: { type: string }
         channel: { $ref: "#/components/schemas/Channel" }
-        provider: { type: string }
+        provider: { type: string, example: resend_api }
         provider_message_id: { type: string }
         status: { $ref: "#/components/schemas/Status" }
         attempts: { type: integer }
         error: { type: string }
+        idempotent_replay: { type: boolean }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
 
