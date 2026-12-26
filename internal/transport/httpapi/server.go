@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuDaMyker/notification-service/internal/apikey"
 	"github.com/QuDaMyker/notification-service/internal/audit"
+	"github.com/QuDaMyker/notification-service/internal/configstore"
 	"github.com/QuDaMyker/notification-service/internal/domain"
 	"github.com/QuDaMyker/notification-service/internal/service"
 )
@@ -23,11 +24,13 @@ const (
 
 // Server exposes the HTTP REST API for notification-service.
 type Server struct {
-	dispatcher *service.Dispatcher
-	auditLog   *audit.Logger
-	keyManager *apikey.Manager
-	log        *slog.Logger
-	handler    http.Handler
+	dispatcher   *service.Dispatcher
+	auditLog     *audit.Logger
+	keyManager   *apikey.Manager
+	configStore  configstore.Store
+	configReload ConfigReloadFunc
+	log          *slog.Logger
+	handler      http.Handler
 }
 
 // NewServer creates an HTTP handler with routes and middleware configured.
@@ -45,10 +48,12 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 		}
 	}
 	s := &Server{
-		dispatcher: dispatcher,
-		auditLog:   auditLog,
-		keyManager: cfg.keyManager,
-		log:        log,
+		dispatcher:   dispatcher,
+		auditLog:     auditLog,
+		keyManager:   cfg.keyManager,
+		configStore:  cfg.configStore,
+		configReload: cfg.configReload,
+		log:          log,
 	}
 
 	mux := http.NewServeMux()
@@ -56,8 +61,10 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("POST /api/v1/notifications/send", s.handleSend)
 	mux.HandleFunc("POST /api/v1/notifications/batch", s.handleSendBatch)
+	mux.HandleFunc("POST /api/v1/notifications/retry-failed", s.handleRetryFailed)
 	mux.HandleFunc("GET /api/v1/notifications", s.handleListNotifications)
 	mux.HandleFunc("GET /api/v1/notifications/{id}", s.handleGetStatus)
+	mux.HandleFunc("POST /api/v1/notifications/{id}/retry", s.handleRetryNotification)
 	mux.HandleFunc("GET /api/v1/notifications/{id}/attempts", s.handleListAttempts)
 	mux.HandleFunc("GET /api/v1/templates", s.handleListTemplates)
 	mux.HandleFunc("POST /api/v1/templates", s.handleCreateOrUpsertTemplate)
@@ -74,6 +81,13 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 	mux.HandleFunc("PUT /api/v1/admin/api-keys/{id}", s.handleUpdateAPIKey)
 	mux.HandleFunc("POST /api/v1/admin/api-keys/{id}/rotate", s.handleRotateAPIKey)
 	mux.HandleFunc("DELETE /api/v1/admin/api-keys/{id}", s.handleRevokeAPIKey)
+	mux.HandleFunc("GET /api/v1/admin/config-categories", s.handleListConfigCategories)
+	mux.HandleFunc("POST /api/v1/admin/config-categories", s.handleUpsertConfigCategory)
+	mux.HandleFunc("GET /api/v1/admin/configurations", s.handleListConfigurations)
+	mux.HandleFunc("POST /api/v1/admin/configurations", s.handleUpsertConfiguration)
+	mux.HandleFunc("PUT /api/v1/admin/configurations/{id}", s.handleUpdateConfiguration)
+	mux.HandleFunc("DELETE /api/v1/admin/configurations/{id}", s.handleDeleteConfiguration)
+	mux.HandleFunc("POST /api/v1/admin/configurations/reload", s.handleReloadConfigurations)
 
 	// Compose middleware chain: requestID -> recover -> logging -> audit -> auth -> rateLimit -> mux.
 	// Running auth before rateLimit binds per-service DB quotas to the authenticated app_id.
@@ -311,6 +325,70 @@ func (s *Server) handleListAttempts(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleRetryNotification(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_INPUT", "notification id is required")
+		return
+	}
+
+	res, err := s.dispatcher.Retry(r.Context(), id)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.recordAudit(r, "", audit.ActionNotificationRetry, audit.ResourceNotification, id, audit.OutcomeFailure, status, err.Error(), nil)
+		writeError(w, r, status, code, err.Error())
+		return
+	}
+
+	httpStatus := http.StatusOK
+	if res.Status == domain.StatusQueued {
+		httpStatus = http.StatusAccepted
+	}
+	s.recordAudit(r, "", audit.ActionNotificationRetry, audit.ResourceNotification, id, audit.OutcomeSuccess, httpStatus, "", map[string]any{
+		"status": res.Status,
+	})
+	writeJSON(w, httpStatus, res)
+}
+
+type retryFailedRequest struct {
+	IDs     []string `json:"ids"`
+	TraceID string   `json:"trace_id"`
+	AppID   string   `json:"app_id"`
+	Limit   int      `json:"limit"`
+}
+
+func (s *Server) handleRetryFailed(w http.ResponseWriter, r *http.Request) {
+	var req retryFailedRequest
+	if r.Body != nil {
+		if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error())
+			return
+		}
+	}
+
+	results, err := s.dispatcher.RetryFailed(r.Context(), req.IDs, req.TraceID, req.AppID, req.Limit)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "RETRY_FAILED", err.Error())
+		return
+	}
+
+	failed := 0
+	for _, item := range results {
+		if item.Error != "" {
+			failed++
+		}
+	}
+	s.recordAudit(r, req.AppID, audit.ActionNotificationRetry, audit.ResourceNotification, "", audit.OutcomeSuccess, http.StatusOK, "", map[string]any{
+		"count":    len(results),
+		"failed":   failed,
+		"trace_id": req.TraceID,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":   len(results),
+		"results": results,
+	})
+}
+
 func (s *Server) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
 	windowParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("window")))
 	var (
@@ -370,6 +448,8 @@ func mapDomainError(err error) (int, string) {
 		return http.StatusUnprocessableEntity, "TEMPLATE_RENDER_ERROR"
 	case errors.Is(err, domain.ErrNotificationNotFound):
 		return http.StatusNotFound, "NOTIFICATION_NOT_FOUND"
+	case errors.Is(err, domain.ErrRetryNotAllowed):
+		return http.StatusConflict, "RETRY_NOT_ALLOWED"
 	case errors.Is(err, domain.ErrQueueFull):
 		return http.StatusServiceUnavailable, "QUEUE_FULL"
 	default:

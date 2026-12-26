@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/redis/go-redis/v9"
@@ -16,6 +17,8 @@ import (
 	"github.com/QuDaMyker/notification-service/internal/audit"
 	"github.com/QuDaMyker/notification-service/internal/channel"
 	"github.com/QuDaMyker/notification-service/internal/config"
+	"github.com/QuDaMyker/notification-service/internal/configstore"
+	"github.com/QuDaMyker/notification-service/internal/domain"
 	"github.com/QuDaMyker/notification-service/internal/logger"
 	emailprovider "github.com/QuDaMyker/notification-service/internal/provider/email"
 	"github.com/QuDaMyker/notification-service/internal/ratelimit"
@@ -67,16 +70,18 @@ func run() error {
 	}
 
 	registry := channel.NewRegistry()
-	emailSender, err := buildEmailSender(cfg, log)
-	if err != nil {
-		return err
-	}
+	var providerLimiter ratelimit.QuotaLimiter
 	if cfg.RateLimit.ProviderRPS > 0 {
 		if redisClient != nil {
-			emailSender = channel.WrapWithLimiter(emailSender, ratelimit.NewRedisLimiter(redisClient, "ntf:rl:provider:", cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst, log))
+			providerLimiter = ratelimit.NewRedisLimiter(redisClient, "ntf:rl:provider:", cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst, log)
 		} else {
-			emailSender = channel.WrapWithRateLimit(emailSender, cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst)
+			providerLimiter = ratelimit.New(cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst)
 		}
+	}
+
+	emailSender, err := buildEmailSenderChain(cfg, providerLimiter, log)
+	if err != nil {
+		return err
 	}
 	registry.Register(emailSender)
 
@@ -89,6 +94,7 @@ func run() error {
 		pgStore     *postgres.Store
 		auditStore  audit.Store
 		apiKeyStore apikey.Store
+		cfgStore    configstore.Store
 		storeDriver = "memory"
 	)
 	if cfg.Database.URL != "" {
@@ -103,12 +109,39 @@ func run() error {
 		tmplEngine.SetStore(postgres.NewTemplateStore(pgStore.Pool()))
 		auditStore = postgres.NewAuditStore(pgStore.Pool())
 		apiKeyStore = postgres.NewAPIKeyStore(pgStore.Pool())
+		cfgStore = postgres.NewConfigStore(pgStore.Pool())
 	} else {
 		store = service.NewMemoryStore(cfg.Broker.IdempotencyTTL)
 		tmplEngine.SetStore(template.NewMemoryStore())
 		auditStore = audit.NewMemoryStore()
 		apiKeyStore = apikey.NewMemoryStore()
+		cfgStore = configstore.NewMemoryStore()
 	}
+
+	dynamicEmail := channel.NewDynamicSender(domain.ChannelEmail, emailSender, cfg.Email.EffectiveProviders())
+	reloadEmailProviders := func(rctx context.Context) ([]string, error) {
+		next, names, err := buildEmailSenderFromStore(rctx, cfgStore, cfg, providerLimiter, log)
+		if err != nil {
+			return dynamicEmail.ActiveProviders(), err
+		}
+		if next != nil && len(names) > 0 {
+			dynamicEmail.Swap(next, names)
+			log.Info("reloaded email provider fallback chain from configuration_data", "providers", names)
+			return names, nil
+		}
+		// Fallback to env-configured chain when no enabled DB providers exist
+		envSender, envErr := buildEmailSenderChain(cfg, providerLimiter, log)
+		if envErr == nil && envSender != nil {
+			envNames := cfg.Email.EffectiveProviders()
+			dynamicEmail.Swap(envSender, envNames)
+			return envNames, nil
+		}
+		return dynamicEmail.ActiveProviders(), nil
+	}
+	if _, err := reloadEmailProviders(ctx); err != nil {
+		log.Warn("initial dynamic email provider load failed, using env fallback", "error", err)
+	}
+	registry.Register(dynamicEmail)
 	auditLog := audit.NewLogger(auditStore, log)
 	keyManager := apikey.NewManager(apiKeyStore)
 	if redisClient != nil {
@@ -163,6 +196,7 @@ func run() error {
 
 	serverOpts := []httpapi.ServerOption{
 		httpapi.WithAPIKeyManager(keyManager, cfg.Auth.AdminAPIKeys),
+		httpapi.WithConfigStore(cfgStore, reloadEmailProviders),
 	}
 	if cfg.RateLimit.Enabled && cfg.RateLimit.RPS > 0 {
 		var lim ratelimit.QuotaLimiter
@@ -227,8 +261,24 @@ func run() error {
 	return nil
 }
 
-func buildEmailSender(cfg config.Config, log *slog.Logger) (channel.Sender, error) {
-	switch cfg.Email.Provider {
+func buildEmailSenderChain(cfg config.Config, limiter ratelimit.QuotaLimiter, log *slog.Logger) (channel.Sender, error) {
+	providers := cfg.Email.EffectiveProviders()
+	senders := make([]channel.Sender, 0, len(providers))
+	for _, name := range providers {
+		s, err := buildSingleEmailSender(name, cfg, log)
+		if err != nil {
+			return nil, err
+		}
+		if limiter != nil {
+			s = channel.WrapWithLimiter(s, limiter)
+		}
+		senders = append(senders, s)
+	}
+	return channel.NewFallbackSender(senders, log), nil
+}
+
+func buildSingleEmailSender(name string, cfg config.Config, log *slog.Logger) (channel.Sender, error) {
+	switch name {
 	case "cloudflare":
 		return emailprovider.NewCloudflareSender(emailprovider.CloudflareConfig{
 			AccountID:   cfg.Cloudflare.AccountID,
@@ -246,6 +296,23 @@ func buildEmailSender(cfg config.Config, log *slog.Logger) (channel.Sender, erro
 			DefaultFrom: cfg.Email.DefaultFrom,
 			DefaultName: cfg.Email.DefaultFromName,
 		}), nil
+	case "mailjet":
+		return emailprovider.NewMailjetSender(emailprovider.MailjetConfig{
+			APIKey:      cfg.Mailjet.APIKey,
+			SecretKey:   cfg.Mailjet.SecretKey,
+			BaseURL:     cfg.Mailjet.BaseURL,
+			HTTPTimeout: cfg.Mailjet.HTTPTimeout,
+			DefaultFrom: cfg.Email.DefaultFrom,
+			DefaultName: cfg.Email.DefaultFromName,
+		}), nil
+	case "mailrelay":
+		return emailprovider.NewMailrelaySender(emailprovider.MailrelayConfig{
+			APIKey:      cfg.Mailrelay.APIKey,
+			BaseURL:     cfg.Mailrelay.BaseURL,
+			HTTPTimeout: cfg.Mailrelay.HTTPTimeout,
+			DefaultFrom: cfg.Email.DefaultFrom,
+			DefaultName: cfg.Email.DefaultFromName,
+		}), nil
 	case "smtp":
 		return emailprovider.NewSMTPSender(emailprovider.SMTPConfig{
 			Host:        cfg.SMTP.Host,
@@ -260,6 +327,132 @@ func buildEmailSender(cfg config.Config, log *slog.Logger) (channel.Sender, erro
 	case "log":
 		return emailprovider.NewLogSender(log, cfg.Email.DefaultFrom), nil
 	default:
-		return nil, fmt.Errorf("unsupported email provider: %s", cfg.Email.Provider)
+		return nil, fmt.Errorf("unsupported email provider: %s", name)
+	}
+}
+
+func buildEmailSenderFromStore(
+	ctx context.Context,
+	store configstore.Store,
+	baseCfg config.Config,
+	limiter ratelimit.QuotaLimiter,
+	log *slog.Logger,
+) (channel.Sender, []string, error) {
+	items, err := store.ListItems(ctx, configstore.CategoryEmailProviders)
+	if err != nil {
+		return nil, nil, err
+	}
+	senders := make([]channel.Sender, 0, len(items))
+	names := make([]string, 0, len(items))
+
+	for _, it := range items {
+		if !it.IsEnabled {
+			continue
+		}
+		providerType := strings.ToLower(strings.TrimSpace(mapString(it.Value, "provider")))
+		if providerType == "" {
+			providerType = strings.ToLower(strings.TrimSpace(it.Key))
+		}
+		mergedCfg := applyProviderOverrides(baseCfg, providerType, it.Value)
+		s, err := buildSingleEmailSender(providerType, mergedCfg, log)
+		if err != nil {
+			log.Warn("skipping invalid email provider config in configuration_data", "key", it.Key, "error", err)
+			continue
+		}
+		if limiter != nil {
+			s = channel.WrapWithLimiter(s, limiter)
+		}
+		senders = append(senders, s)
+		names = append(names, fmt.Sprintf("%s(p%d)", s.Name(), it.Priority))
+	}
+	if len(senders) == 0 {
+		return nil, nil, nil
+	}
+	return channel.NewFallbackSender(senders, log), names, nil
+}
+
+func applyProviderOverrides(cfg config.Config, provider string, v map[string]any) config.Config {
+	if df := mapString(v, "default_from"); df != "" {
+		cfg.Email.DefaultFrom = df
+	}
+	if dn := mapString(v, "default_from_name"); dn != "" {
+		cfg.Email.DefaultFromName = dn
+	}
+	switch provider {
+	case "resend":
+		if s := mapString(v, "api_key"); s != "" {
+			cfg.Resend.APIKey = s
+		}
+		if s := mapString(v, "base_url"); s != "" {
+			cfg.Resend.BaseURL = s
+		}
+	case "mailjet":
+		if s := mapString(v, "api_key"); s != "" {
+			cfg.Mailjet.APIKey = s
+		}
+		if s := mapString(v, "secret_key"); s != "" {
+			cfg.Mailjet.SecretKey = s
+		}
+		if s := mapString(v, "base_url"); s != "" {
+			cfg.Mailjet.BaseURL = s
+		}
+	case "mailrelay":
+		if s := mapString(v, "api_key"); s != "" {
+			cfg.Mailrelay.APIKey = s
+		}
+		if s := mapString(v, "base_url"); s != "" {
+			cfg.Mailrelay.BaseURL = s
+		}
+	case "cloudflare":
+		if s := mapString(v, "account_id"); s != "" {
+			cfg.Cloudflare.AccountID = s
+		}
+		if s := mapString(v, "api_token"); s != "" {
+			cfg.Cloudflare.APIToken = s
+		}
+		if s := mapString(v, "base_url"); s != "" {
+			cfg.Cloudflare.BaseURL = s
+		}
+	case "smtp":
+		if s := mapString(v, "host"); s != "" {
+			cfg.SMTP.Host = s
+		}
+		if p := mapInt(v, "port"); p > 0 {
+			cfg.SMTP.Port = p
+		}
+		if s := mapString(v, "username"); s != "" {
+			cfg.SMTP.Username = s
+		}
+		if s := mapString(v, "password"); s != "" {
+			cfg.SMTP.Password = s
+		}
+		if s := mapString(v, "tls_mode"); s != "" {
+			cfg.SMTP.TLSMode = s
+		}
+	}
+	return cfg
+}
+
+func mapString(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	if v, ok := m[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func mapInt(m map[string]any, key string) int {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	default:
+		return 0
 	}
 }

@@ -149,17 +149,24 @@ func (s *Store) Save(ctx context.Context, rec service.NotificationRecord) error 
 		idempKey = &k
 	}
 
+	var payloadJSON []byte
+	if rec.Payload != nil {
+		if b, err := json.Marshal(rec.Payload); err == nil {
+			payloadJSON = b
+		}
+	}
+
 	const q = `
 		INSERT INTO notifications (
 			id, trace_id, idempotency_key, app_id, channel,
 			recipient_email, recipient_device_token, recipient_phone, recipient_json,
 			template, subject, status, provider, provider_message_id,
-			attempts, error, metadata_json, created_at, updated_at
+			attempts, error, metadata_json, payload_json, created_at, updated_at
 		) VALUES (
 			$1, $2, $3, $4, $5,
 			$6, $7, $8, $9,
 			$10, $11, $12, $13, $14,
-			$15, $16, $17, $18, $19
+			$15, $16, $17, $18, $19, $20
 		)
 		ON CONFLICT (id) DO UPDATE SET
 			trace_id = CASE WHEN EXCLUDED.trace_id <> '' THEN EXCLUDED.trace_id ELSE notifications.trace_id END,
@@ -169,6 +176,7 @@ func (s *Store) Save(ctx context.Context, rec service.NotificationRecord) error 
 			attempts = GREATEST(notifications.attempts, EXCLUDED.attempts),
 			error = EXCLUDED.error,
 			subject = CASE WHEN EXCLUDED.subject <> '' THEN EXCLUDED.subject ELSE notifications.subject END,
+			payload_json = COALESCE(EXCLUDED.payload_json, notifications.payload_json),
 			updated_at = EXCLUDED.updated_at
 	`
 
@@ -190,6 +198,7 @@ func (s *Store) Save(ctx context.Context, rec service.NotificationRecord) error 
 		rec.Result.Attempts,
 		rec.Result.Error,
 		metaJSON,
+		payloadJSON,
 		rec.Result.CreatedAt,
 		rec.Result.UpdatedAt,
 	}
@@ -336,6 +345,72 @@ func (s *Store) ListAttempts(ctx context.Context, notificationID string) ([]serv
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// GetPayload returns the original notification payload and latest send result for retrying delivery.
+func (s *Store) GetPayload(ctx context.Context, id string) (domain.Notification, domain.SendResult, bool, error) {
+	const q = `
+		SELECT id, trace_id, app_id, channel, recipient_json, template, subject,
+		       status, provider, provider_message_id, attempts, error,
+		       metadata_json, payload_json, created_at, updated_at
+		FROM notifications
+		WHERE id = $1
+	`
+	var (
+		res           domain.SendResult
+		traceID       string
+		appID         string
+		ch            string
+		recipientJSON []byte
+		tmpl          string
+		subject       string
+		status        string
+		metaJSON      []byte
+		payloadJSON   []byte
+	)
+	err := s.pool.QueryRow(ctx, q, id).Scan(
+		&res.NotificationID, &traceID, &appID, &ch, &recipientJSON, &tmpl, &subject,
+		&status, &res.Provider, &res.ProviderMessageID, &res.Attempts, &res.Error,
+		&metaJSON, &payloadJSON, &res.CreatedAt, &res.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Notification{}, domain.SendResult{}, false, nil
+		}
+		return domain.Notification{}, domain.SendResult{}, false, err
+	}
+	res.Channel = domain.Channel(ch)
+	res.Status = domain.Status(status)
+
+	var n domain.Notification
+	if len(payloadJSON) > 0 && string(payloadJSON) != "null" {
+		if err := json.Unmarshal(payloadJSON, &n); err == nil {
+			n.ID = res.NotificationID
+			if n.Channel == "" {
+				n.Channel = res.Channel
+			}
+			return n, res, true, nil
+		}
+	}
+
+	// Best-effort reconstruction for historical rows written before migration 007.
+	var recipient domain.Recipient
+	_ = json.Unmarshal(recipientJSON, &recipient)
+	var metadata map[string]string
+	_ = json.Unmarshal(metaJSON, &metadata)
+
+	n = domain.Notification{
+		ID:        res.NotificationID,
+		TraceID:   traceID,
+		AppID:     appID,
+		Channel:   res.Channel,
+		Recipient: recipient,
+		Template:  tmpl,
+		Subject:   subject,
+		Metadata:  metadata,
+		CreatedAt: res.CreatedAt,
+	}
+	return n, res, true, nil
 }
 
 // GetMetrics aggregates dashboard KPIs, breakdowns, timeseries, and River queue stats for the given window.

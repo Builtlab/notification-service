@@ -21,6 +21,7 @@ type NotificationRecord struct {
 	Template       string
 	Subject        string
 	Metadata       map[string]string
+	Payload        *domain.Notification
 	// Final indicates a terminal HTTP request outcome (queued/sent/failed) that should
 	// be committed atomically with an audit_logs entry when running in an HTTP request context.
 	Final bool
@@ -130,6 +131,7 @@ type Store interface {
 	RecordAttempt(ctx context.Context, attempt DeliveryAttempt) error
 	ListAttempts(ctx context.Context, notificationID string) ([]DeliveryAttempt, error)
 	GetByID(ctx context.Context, id string) (domain.SendResult, bool, error)
+	GetPayload(ctx context.Context, id string) (domain.Notification, domain.SendResult, bool, error)
 	GetByIdempotencyKey(ctx context.Context, key string) (domain.SendResult, bool, error)
 	List(ctx context.Context, filter ListFilter) ([]NotificationSummary, error)
 	GetMetrics(ctx context.Context, window time.Duration) (MetricsReport, error)
@@ -304,6 +306,31 @@ func (s *MemoryStore) GetByIdempotencyKey(_ context.Context, key string) (domain
 		return domain.SendResult{}, false, nil
 	}
 	return entry.record.Result, true, nil
+}
+
+func (s *MemoryStore) GetPayload(_ context.Context, id string) (domain.Notification, domain.SendResult, bool, error) {
+	s.mu.RLock()
+	entry, ok := s.byID[id]
+	s.mu.RUnlock()
+	if !ok || time.Now().UTC().After(entry.expiresAt) {
+		return domain.Notification{}, domain.SendResult{}, false, nil
+	}
+	if entry.record.Payload != nil {
+		return *entry.record.Payload, entry.record.Result, true, nil
+	}
+	return domain.Notification{
+		ID:        entry.record.Result.NotificationID,
+		TraceID:   entry.record.TraceID,
+		AppID:     entry.record.AppID,
+		Channel:   entry.record.Result.Channel,
+		From:      entry.record.From,
+		FromName:  entry.record.FromName,
+		Recipient: entry.record.Recipient,
+		Template:  entry.record.Template,
+		Subject:   entry.record.Subject,
+		Metadata:  entry.record.Metadata,
+		CreatedAt: entry.record.Result.CreatedAt,
+	}, entry.record.Result, true, nil
 }
 
 func (s *MemoryStore) List(_ context.Context, filter ListFilter) ([]NotificationSummary, error) {

@@ -75,6 +75,17 @@ func (w *notificationWorker) Work(ctx context.Context, job *river.Job[SendNotifi
 	if err == nil {
 		return nil
 	}
+	if snooze, ok := domain.RateLimitRetryAfter(err); ok {
+		w.log.Warn("snoozing river job due to provider rate limit (429)",
+			"job_id", job.ID,
+			"notification_id", job.Args.Notification.ID,
+			"channel", job.Args.Notification.Channel,
+			"attempt", job.Attempt,
+			"snooze", snooze.String(),
+			"error", err,
+		)
+		return river.JobSnooze(snooze)
+	}
 	if !domain.IsRetryable(err) {
 		w.log.Warn("cancelling river job due to permanent error",
 			"job_id", job.ID,

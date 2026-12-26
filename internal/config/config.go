@@ -19,6 +19,8 @@ type Config struct {
 	Email      EmailConfig
 	Cloudflare CloudflareConfig
 	Resend     ResendConfig
+	Mailjet    MailjetConfig
+	Mailrelay  MailrelayConfig
 	SMTP       SMTPConfig
 	Templates  TemplatesConfig
 	Broker     BrokerConfig
@@ -56,9 +58,21 @@ type AuthConfig struct {
 }
 
 type EmailConfig struct {
-	Provider        string // cloudflare | smtp | log
+	Provider        string   // single provider fallback when EMAIL_PROVIDERS is unset
+	Providers       []string // ordered failover chain, e.g. ["resend", "mailjet", "smtp"]
 	DefaultFrom     string
 	DefaultFromName string
+}
+
+// EffectiveProviders returns the ordered list of email providers to try.
+func (e EmailConfig) EffectiveProviders() []string {
+	if len(e.Providers) > 0 {
+		return e.Providers
+	}
+	if e.Provider != "" {
+		return []string{e.Provider}
+	}
+	return []string{"log"}
 }
 
 type CloudflareConfig struct {
@@ -69,6 +83,19 @@ type CloudflareConfig struct {
 }
 
 type ResendConfig struct {
+	APIKey      string
+	BaseURL     string
+	HTTPTimeout time.Duration
+}
+
+type MailjetConfig struct {
+	APIKey      string
+	SecretKey   string
+	BaseURL     string
+	HTTPTimeout time.Duration
+}
+
+type MailrelayConfig struct {
 	APIKey      string
 	BaseURL     string
 	HTTPTimeout time.Duration
@@ -137,6 +164,7 @@ func Load() (Config, error) {
 		},
 		Email: EmailConfig{
 			Provider:        strings.ToLower(getEnv("EMAIL_PROVIDER", "log")),
+			Providers:       getLowerCSV("EMAIL_PROVIDERS"),
 			DefaultFrom:     getEnv("EMAIL_DEFAULT_FROM", "no-reply@example.com"),
 			DefaultFromName: getEnv("EMAIL_DEFAULT_FROM_NAME", "Notification Service"),
 		},
@@ -150,6 +178,17 @@ func Load() (Config, error) {
 			APIKey:      getEnv("RESEND_API_KEY", ""),
 			BaseURL:     strings.TrimRight(getEnv("RESEND_API_BASE_URL", "https://api.resend.com"), "/"),
 			HTTPTimeout: getDuration("RESEND_HTTP_TIMEOUT", 10*time.Second),
+		},
+		Mailjet: MailjetConfig{
+			APIKey:      getEnv("MAILJET_API_KEY", ""),
+			SecretKey:   getEnv("MAILJET_SECRET_KEY", ""),
+			BaseURL:     strings.TrimRight(getEnv("MAILJET_API_BASE_URL", "https://api.mailjet.com"), "/"),
+			HTTPTimeout: getDuration("MAILJET_HTTP_TIMEOUT", 10*time.Second),
+		},
+		Mailrelay: MailrelayConfig{
+			APIKey:      getEnv("MAILRELAY_API_KEY", ""),
+			BaseURL:     strings.TrimRight(getEnv("MAILRELAY_API_BASE_URL", ""), "/"),
+			HTTPTimeout: getDuration("MAILRELAY_HTTP_TIMEOUT", 10*time.Second),
 		},
 		SMTP: SMTPConfig{
 			Host:     getEnv("SMTP_HOST", "smtp.mx.cloudflare.net"),
@@ -175,8 +214,8 @@ func Load() (Config, error) {
 			Enabled:       getBool("RATE_LIMIT_ENABLED", true),
 			RPS:           getFloat("RATE_LIMIT_RPS", 50),
 			Burst:         getInt("RATE_LIMIT_BURST", 100),
-			ProviderRPS:   getFloat("PROVIDER_RATE_LIMIT_RPS", 20),
-			ProviderBurst: getInt("PROVIDER_RATE_LIMIT_BURST", 40),
+			ProviderRPS:   getFloat("PROVIDER_RATE_LIMIT_RPS", 8),
+			ProviderBurst: getInt("PROVIDER_RATE_LIMIT_BURST", 2),
 		},
 	}
 
@@ -188,37 +227,47 @@ func Load() (Config, error) {
 
 // Validate checks critical configuration invariants at startup.
 func (c Config) Validate() error {
-	switch c.Email.Provider {
-	case "cloudflare":
-		if c.Cloudflare.AccountID == "" {
-			return fmt.Errorf("CLOUDFLARE_ACCOUNT_ID is required when EMAIL_PROVIDER=cloudflare")
-		}
-		if strings.Contains(c.Cloudflare.AccountID, "@") {
-			return fmt.Errorf("CLOUDFLARE_ACCOUNT_ID must be your 32-char hex Cloudflare Account ID, not an email address")
-		}
-		if c.Cloudflare.APIToken == "" {
-			return fmt.Errorf("CLOUDFLARE_API_TOKEN is required when EMAIL_PROVIDER=cloudflare")
-		}
-	case "resend":
-		if c.Resend.APIKey == "" {
-			return fmt.Errorf("RESEND_API_KEY is required when EMAIL_PROVIDER=resend")
-		}
-	case "smtp":
-		if c.SMTP.Host == "" {
-			return fmt.Errorf("SMTP_HOST is required when EMAIL_PROVIDER=smtp")
-		}
-		if c.SMTP.Port <= 0 || c.SMTP.Port > 65535 {
-			return fmt.Errorf("SMTP_PORT must be between 1 and 65535")
-		}
-		switch c.SMTP.TLSMode {
-		case "implicit", "starttls", "none":
+	for _, provider := range c.Email.EffectiveProviders() {
+		switch provider {
+		case "cloudflare":
+			if c.Cloudflare.AccountID == "" {
+				return fmt.Errorf("CLOUDFLARE_ACCOUNT_ID is required when using cloudflare provider")
+			}
+			if strings.Contains(c.Cloudflare.AccountID, "@") {
+				return fmt.Errorf("CLOUDFLARE_ACCOUNT_ID must be your 32-char hex Cloudflare Account ID, not an email address")
+			}
+			if c.Cloudflare.APIToken == "" {
+				return fmt.Errorf("CLOUDFLARE_API_TOKEN is required when using cloudflare provider")
+			}
+		case "resend":
+			if c.Resend.APIKey == "" {
+				return fmt.Errorf("RESEND_API_KEY is required when using resend provider")
+			}
+		case "mailjet":
+			if c.Mailjet.APIKey == "" || c.Mailjet.SecretKey == "" {
+				return fmt.Errorf("MAILJET_API_KEY and MAILJET_SECRET_KEY are required when using mailjet provider")
+			}
+		case "mailrelay":
+			if c.Mailrelay.APIKey == "" || c.Mailrelay.BaseURL == "" {
+				return fmt.Errorf("MAILRELAY_API_KEY and MAILRELAY_API_BASE_URL are required when using mailrelay provider")
+			}
+		case "smtp":
+			if c.SMTP.Host == "" {
+				return fmt.Errorf("SMTP_HOST is required when using smtp provider")
+			}
+			if c.SMTP.Port <= 0 || c.SMTP.Port > 65535 {
+				return fmt.Errorf("SMTP_PORT must be between 1 and 65535")
+			}
+			switch c.SMTP.TLSMode {
+			case "implicit", "starttls", "none":
+			default:
+				return fmt.Errorf("unsupported SMTP_TLS_MODE %q (allowed: implicit, starttls, none)", c.SMTP.TLSMode)
+			}
+		case "log":
+			// Dry-run logger provider requires no credentials.
 		default:
-			return fmt.Errorf("unsupported SMTP_TLS_MODE %q (allowed: implicit, starttls, none)", c.SMTP.TLSMode)
+			return fmt.Errorf("unsupported email provider %q (allowed: cloudflare, resend, mailjet, mailrelay, smtp, log)", provider)
 		}
-	case "log":
-		// Dry-run logger provider requires no credentials.
-	default:
-		return fmt.Errorf("unsupported EMAIL_PROVIDER %q (allowed: cloudflare, resend, smtp, log)", c.Email.Provider)
 	}
 
 	if c.App.Env == "production" && len(c.Auth.APIKeys) == 0 {
@@ -338,4 +387,12 @@ func getCSV(key string) []string {
 		}
 	}
 	return out
+}
+
+func getLowerCSV(key string) []string {
+	items := getCSV(key)
+	for i := range items {
+		items[i] = strings.ToLower(items[i])
+	}
+	return items
 }
