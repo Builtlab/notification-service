@@ -16,6 +16,14 @@ type Sender interface {
 	Send(ctx context.Context, msg domain.RenderedMessage) (domain.SendResult, error)
 }
 
+// BatchSender is optionally implemented by providers that support sending multiple
+// messages in a single upstream API request (e.g. Resend /emails/batch, Mailjet v3.1).
+type BatchSender interface {
+	Sender
+	MaxBatchSize() int
+	SendBatch(ctx context.Context, msgs []domain.RenderedMessage) ([]domain.SendResult, []error)
+}
+
 // Registry maps each domain.Channel to its active Sender implementation.
 type Registry struct {
 	mu      sync.RWMutex

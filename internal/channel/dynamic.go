@@ -57,3 +57,35 @@ func (d *DynamicSender) Send(ctx context.Context, msg domain.RenderedMessage) (d
 	}
 	return s.Send(ctx, msg)
 }
+
+func (d *DynamicSender) MaxBatchSize() int {
+	d.mu.RLock()
+	s := d.current
+	d.mu.RUnlock()
+	if bs, ok := s.(BatchSender); ok {
+		return bs.MaxBatchSize()
+	}
+	return 1
+}
+
+func (d *DynamicSender) SendBatch(ctx context.Context, msgs []domain.RenderedMessage) ([]domain.SendResult, []error) {
+	d.mu.RLock()
+	s := d.current
+	d.mu.RUnlock()
+	if s == nil {
+		errs := make([]error, len(msgs))
+		for i := range errs {
+			errs[i] = domain.ErrProviderNotConfigured
+		}
+		return make([]domain.SendResult, len(msgs)), errs
+	}
+	if bs, ok := s.(BatchSender); ok {
+		return bs.SendBatch(ctx, msgs)
+	}
+	results := make([]domain.SendResult, len(msgs))
+	errs := make([]error, len(msgs))
+	for i, m := range msgs {
+		results[i], errs[i] = s.Send(ctx, m)
+	}
+	return results, errs
+}

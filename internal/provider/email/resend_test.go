@@ -139,3 +139,33 @@ func TestResendSender_429RetryAfter(t *testing.T) {
 		t.Fatalf("expected 5s retry-after, got %v", d)
 	}
 }
+
+func TestResendSender_SendBatch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/emails/batch" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":[{"id":"re_b1"},{"id":"re_b2"}]}`))
+	}))
+	defer srv.Close()
+
+	sender := NewResendSender(ResendConfig{
+		APIKey:      "re_test_secret",
+		BaseURL:     srv.URL,
+		DefaultFrom: "no-reply@builtlab.io.vn",
+		HTTPClient:  srv.Client(),
+	})
+
+	results, errs := sender.SendBatch(context.Background(), []domain.RenderedMessage{
+		{NotificationID: "ntf_1", Channel: domain.ChannelEmail, Recipient: domain.Recipient{Email: "a@example.com"}, Subject: "Hi A", BodyText: "A"},
+		{NotificationID: "ntf_2", Channel: domain.ChannelEmail, Recipient: domain.Recipient{Email: "b@example.com"}, Subject: "Hi B", BodyText: "B"},
+	})
+	if len(results) != 2 || errs[0] != nil || errs[1] != nil {
+		t.Fatalf("unexpected batch result: res=%+v errs=%+v", results, errs)
+	}
+	if results[0].ProviderMessageID != "re_b1" || results[1].ProviderMessageID != "re_b2" {
+		t.Errorf("unexpected IDs: %+v", results)
+	}
+}

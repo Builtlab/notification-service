@@ -42,7 +42,7 @@ func NewMailjetSender(cfg MailjetConfig) *MailjetSender {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: cfg.HTTPTimeout}
+		client = newPooledHTTPClient(cfg.HTTPTimeout)
 	}
 	return &MailjetSender{
 		cfg:    cfg,
@@ -216,6 +216,162 @@ func (s *MailjetSender) Send(ctx context.Context, msg domain.RenderedMessage) (d
 		Status:            domain.StatusSent,
 		UpdatedAt:         time.Now().UTC(),
 	}, nil
+}
+
+// MaxBatchSize returns Mailjet v3.1's native maximum (50 messages per HTTP call).
+func (s *MailjetSender) MaxBatchSize() int { return 50 }
+
+// SendBatch dispatches up to 50 emails in a single Mailjet POST /v3.1/send request.
+func (s *MailjetSender) SendBatch(ctx context.Context, msgs []domain.RenderedMessage) ([]domain.SendResult, []error) {
+	results := make([]domain.SendResult, len(msgs))
+	errs := make([]error, len(msgs))
+	if len(msgs) == 0 {
+		return results, errs
+	}
+	if len(msgs) == 1 {
+		results[0], errs[0] = s.Send(ctx, msgs[0])
+		return results, errs
+	}
+
+	failAll := func(err error) ([]domain.SendResult, []error) {
+		for i := range errs {
+			errs[i] = err
+		}
+		return results, errs
+	}
+
+	mjMsgs := make([]mailjetMessage, len(msgs))
+	for i, msg := range msgs {
+		m := mailjetMessage{
+			From: mailjetAddress{
+				Email: firstNonEmpty(msg.From, s.cfg.DefaultFrom),
+				Name:  firstNonEmpty(msg.FromName, s.cfg.DefaultName),
+			},
+			To:       []mailjetAddress{{Email: msg.Recipient.Email, Name: msg.Recipient.Name}},
+			Subject:  msg.Subject,
+			TextPart: msg.BodyText,
+			HTMLPart: msg.BodyHTML,
+			CustomID: msg.NotificationID,
+			Headers:  msg.Headers,
+		}
+		for _, cc := range msg.Recipient.CC {
+			if strings.TrimSpace(cc) != "" {
+				m.Cc = append(m.Cc, mailjetAddress{Email: strings.TrimSpace(cc)})
+			}
+		}
+		for _, bcc := range msg.Recipient.BCC {
+			if strings.TrimSpace(bcc) != "" {
+				m.Bcc = append(m.Bcc, mailjetAddress{Email: strings.TrimSpace(bcc)})
+			}
+		}
+		if strings.TrimSpace(msg.Recipient.ReplyTo) != "" {
+			m.ReplyTo = &mailjetAddress{Email: strings.TrimSpace(msg.Recipient.ReplyTo)}
+		}
+		mjMsgs[i] = m
+	}
+
+	body, err := json.Marshal(mailjetSendRequest{Messages: mjMsgs})
+	if err != nil {
+		return failAll(&domain.DeliveryError{
+			Provider:  s.Name(),
+			Retryable: false,
+			Err:       fmt.Errorf("marshal batch request: %w", err),
+		})
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.BaseURL+"/v3.1/send", bytes.NewReader(body))
+	if err != nil {
+		return failAll(&domain.DeliveryError{
+			Provider:  s.Name(),
+			Retryable: false,
+			Err:       fmt.Errorf("build batch request: %w", err),
+		})
+	}
+	req.SetBasicAuth(s.cfg.APIKey, s.cfg.SecretKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return failAll(&domain.DeliveryError{
+			Provider:  s.Name(),
+			Retryable: true,
+			Err:       fmt.Errorf("batch http call failed: %w", err),
+		})
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return failAll(&domain.DeliveryError{
+			Provider:   s.Name(),
+			StatusCode: resp.StatusCode,
+			Retryable:  true,
+			Err:        fmt.Errorf("read batch response: %w", err),
+		})
+	}
+
+	var mjResp mailjetSendResponse
+	_ = json.Unmarshal(respBody, &mjResp)
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		var retryAfter time.Duration
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+		}
+		return failAll(&domain.DeliveryError{
+			Provider:   s.Name(),
+			StatusCode: resp.StatusCode,
+			Retryable:  retryable,
+			RetryAfter: retryAfter,
+			Err:        fmt.Errorf("mailjet batch api error: %s", extractMailjetError(mjResp, respBody)),
+		})
+	}
+
+	now := time.Now().UTC()
+	for i := range msgs {
+		if i >= len(mjResp.Messages) {
+			errs[i] = &domain.DeliveryError{
+				Provider:   s.Name(),
+				StatusCode: resp.StatusCode,
+				Retryable:  true,
+				Err:        fmt.Errorf("mailjet batch missing response item %d", i),
+			}
+			continue
+		}
+		mRes := mjResp.Messages[i]
+		if !strings.EqualFold(mRes.Status, "success") {
+			errMsg := "message rejected"
+			if len(mRes.Errors) > 0 {
+				errMsg = fmt.Sprintf("[%s] %s", mRes.Errors[0].ErrorCode, mRes.Errors[0].ErrorMessage)
+			}
+			errs[i] = &domain.DeliveryError{
+				Provider:   s.Name(),
+				StatusCode: resp.StatusCode,
+				Retryable:  false,
+				Err:        fmt.Errorf("mailjet batch item failed: %s", errMsg),
+			}
+			continue
+		}
+		var providerMsgID string
+		if len(mRes.To) > 0 {
+			if mRes.To[0].MessageUUID != "" {
+				providerMsgID = mRes.To[0].MessageUUID
+			} else if mRes.To[0].MessageID != 0 {
+				providerMsgID = strconv.FormatInt(mRes.To[0].MessageID, 10)
+			}
+		}
+		results[i] = domain.SendResult{
+			NotificationID:    msgs[i].NotificationID,
+			Channel:           domain.ChannelEmail,
+			Provider:          s.Name(),
+			ProviderMessageID: providerMsgID,
+			Status:            domain.StatusSent,
+			UpdatedAt:         now,
+		}
+	}
+	return results, errs
 }
 
 func extractMailjetError(resp mailjetSendResponse, raw []byte) string {

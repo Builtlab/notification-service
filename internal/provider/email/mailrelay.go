@@ -37,7 +37,7 @@ func NewMailrelaySender(cfg MailrelayConfig) *MailrelaySender {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: cfg.HTTPTimeout}
+		client = newPooledHTTPClient(cfg.HTTPTimeout)
 	}
 	return &MailrelaySender{
 		cfg:    cfg,

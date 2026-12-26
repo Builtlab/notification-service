@@ -117,6 +117,7 @@ type TemplatesConfig struct {
 type BrokerConfig struct {
 	Driver                      string // memory | river (future: kafka | rabbitmq)
 	Concurrency                 int
+	BulkConcurrency             int
 	BufferSize                  int
 	MaxRetries                  int
 	InitialBackoff              time.Duration
@@ -128,11 +129,12 @@ type BrokerConfig struct {
 }
 
 type RateLimitConfig struct {
-	Enabled       bool
-	RPS           float64
-	Burst         int
-	ProviderRPS   float64
-	ProviderBurst int
+	Enabled               bool
+	RPS                   float64
+	Burst                 int
+	ProviderRPS           float64
+	ProviderBurst         int
+	ProviderQuotaCooldown time.Duration
 }
 
 // Load loads configuration from environment variables (optionally reading .env first if present).
@@ -207,6 +209,7 @@ func Load() (Config, error) {
 		Broker: BrokerConfig{
 			Driver:                      strings.ToLower(getEnv("BROKER_DRIVER", "memory")),
 			Concurrency:                 getInt("WORKER_CONCURRENCY", 4),
+			BulkConcurrency:             getInt("BULK_WORKER_CONCURRENCY", 15),
 			BufferSize:                  getInt("QUEUE_BUFFER_SIZE", 256),
 			MaxRetries:                  getInt("RETRY_MAX_ATTEMPTS", 3),
 			InitialBackoff:              getDuration("RETRY_INITIAL_BACKOFF", 500*time.Millisecond),
@@ -217,11 +220,12 @@ func Load() (Config, error) {
 			RateLimitDeferNextDayHourUT: getInt("RATE_LIMIT_DEFER_NEXT_DAY_HOUR_UTC", 1),
 		},
 		RateLimit: RateLimitConfig{
-			Enabled:       getBool("RATE_LIMIT_ENABLED", true),
-			RPS:           getFloat("RATE_LIMIT_RPS", 50),
-			Burst:         getInt("RATE_LIMIT_BURST", 100),
-			ProviderRPS:   getFloat("PROVIDER_RATE_LIMIT_RPS", 8),
-			ProviderBurst: getInt("PROVIDER_RATE_LIMIT_BURST", 2),
+			Enabled:               getBool("RATE_LIMIT_ENABLED", true),
+			RPS:                   getFloat("RATE_LIMIT_RPS", 50),
+			Burst:                 getInt("RATE_LIMIT_BURST", 100),
+			ProviderRPS:           getFloat("PROVIDER_RATE_LIMIT_RPS", 8),
+			ProviderBurst:         getInt("PROVIDER_RATE_LIMIT_BURST", 2),
+			ProviderQuotaCooldown: getDuration("PROVIDER_QUOTA_COOLDOWN", 30*time.Minute),
 		},
 	}
 
