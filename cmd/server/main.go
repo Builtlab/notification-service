@@ -153,14 +153,20 @@ func run() error {
 		consumer    broker.Consumer
 		riverBroker *broker.RiverBroker
 	)
+	defaultDeferPolicy := broker.RateLimitDeferPolicy{
+		MaxConsecutive429: cfg.Broker.RateLimitDeferThreshold,
+		Templates:         cfg.Broker.RateLimitDeferTemplates,
+		NextDayHourUTC:    cfg.Broker.RateLimitDeferNextDayHourUT,
+	}
 	switch cfg.Broker.Driver {
 	case "river":
 		var err error
 		riverBroker, err = broker.NewRiverBroker(ctx, broker.RiverConfig{
-			Pool:        pgStore.Pool(),
-			Concurrency: cfg.Broker.Concurrency,
-			MaxAttempts: cfg.Broker.MaxRetries,
-			AutoMigrate: cfg.Database.AutoMigrate,
+			Pool:                 pgStore.Pool(),
+			Concurrency:          cfg.Broker.Concurrency,
+			MaxAttempts:          cfg.Broker.MaxRetries,
+			AutoMigrate:          cfg.Database.AutoMigrate,
+			RateLimitDeferPolicy: defaultDeferPolicy,
 		}, log)
 		if err != nil {
 			return fmt.Errorf("init river broker: %w", err)
@@ -194,9 +200,18 @@ func run() error {
 		return fmt.Errorf("start broker: %w", err)
 	}
 
+	reloadRuntimeConfigs := func(rctx context.Context) ([]string, error) {
+		if riverBroker != nil {
+			policy := loadRateLimitDeferPolicyFromStore(rctx, cfgStore, defaultDeferPolicy)
+			riverBroker.SetRateLimitDeferPolicy(policy)
+		}
+		return reloadEmailProviders(rctx)
+	}
+	_, _ = reloadRuntimeConfigs(ctx)
+
 	serverOpts := []httpapi.ServerOption{
 		httpapi.WithAPIKeyManager(keyManager, cfg.Auth.AdminAPIKeys),
-		httpapi.WithConfigStore(cfgStore, reloadEmailProviders),
+		httpapi.WithConfigStore(cfgStore, reloadRuntimeConfigs),
 	}
 	if cfg.RateLimit.Enabled && cfg.RateLimit.RPS > 0 {
 		var lim ratelimit.QuotaLimiter
@@ -455,4 +470,48 @@ func mapInt(m map[string]any, key string) int {
 	default:
 		return 0
 	}
+}
+
+func loadRateLimitDeferPolicyFromStore(
+	ctx context.Context,
+	store configstore.Store,
+	fallback broker.RateLimitDeferPolicy,
+) broker.RateLimitDeferPolicy {
+	items, err := store.ListItems(ctx, configstore.CategoryDelivery)
+	if err != nil {
+		return fallback
+	}
+	for _, it := range items {
+		if it.Key != "rate_limit_defer" {
+			continue
+		}
+		if !it.IsEnabled {
+			return broker.RateLimitDeferPolicy{MaxConsecutive429: 0}
+		}
+		out := fallback
+		if n := mapInt(it.Value, "max_consecutive_429"); n > 0 {
+			out.MaxConsecutive429 = n
+		}
+		if h, ok := it.Value["next_day_hour_utc"]; ok {
+			switch hv := h.(type) {
+			case float64:
+				out.NextDayHourUTC = int(hv)
+			case int:
+				out.NextDayHourUTC = hv
+			}
+		}
+		if rawTemplates, ok := it.Value["templates"].([]any); ok {
+			var tmpls []string
+			for _, elem := range rawTemplates {
+				if s, ok := elem.(string); ok && strings.TrimSpace(s) != "" {
+					tmpls = append(tmpls, strings.ToLower(strings.TrimSpace(s)))
+				}
+			}
+			if len(tmpls) > 0 {
+				out.Templates = tmpls
+			}
+		}
+		return out
+	}
+	return fallback
 }

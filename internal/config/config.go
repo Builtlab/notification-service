@@ -115,13 +115,16 @@ type TemplatesConfig struct {
 }
 
 type BrokerConfig struct {
-	Driver         string // memory | river (future: kafka | rabbitmq)
-	Concurrency    int
-	BufferSize     int
-	MaxRetries     int
-	InitialBackoff time.Duration
-	MaxBackoff     time.Duration
-	IdempotencyTTL time.Duration
+	Driver                      string // memory | river (future: kafka | rabbitmq)
+	Concurrency                 int
+	BufferSize                  int
+	MaxRetries                  int
+	InitialBackoff              time.Duration
+	MaxBackoff                  time.Duration
+	IdempotencyTTL              time.Duration
+	RateLimitDeferThreshold     int
+	RateLimitDeferTemplates     []string
+	RateLimitDeferNextDayHourUT int
 }
 
 type RateLimitConfig struct {
@@ -202,13 +205,16 @@ func Load() (Config, error) {
 			Dir: getEnv("TEMPLATES_DIR", ""),
 		},
 		Broker: BrokerConfig{
-			Driver:         strings.ToLower(getEnv("BROKER_DRIVER", "memory")),
-			Concurrency:    getInt("WORKER_CONCURRENCY", 4),
-			BufferSize:     getInt("QUEUE_BUFFER_SIZE", 256),
-			MaxRetries:     getInt("RETRY_MAX_ATTEMPTS", 3),
-			InitialBackoff: getDuration("RETRY_INITIAL_BACKOFF", 500*time.Millisecond),
-			MaxBackoff:     getDuration("RETRY_MAX_BACKOFF", 10*time.Second),
-			IdempotencyTTL: getDuration("IDEMPOTENCY_TTL", 24*time.Hour),
+			Driver:                      strings.ToLower(getEnv("BROKER_DRIVER", "memory")),
+			Concurrency:                 getInt("WORKER_CONCURRENCY", 4),
+			BufferSize:                  getInt("QUEUE_BUFFER_SIZE", 256),
+			MaxRetries:                  getInt("RETRY_MAX_ATTEMPTS", 3),
+			InitialBackoff:              getDuration("RETRY_INITIAL_BACKOFF", 500*time.Millisecond),
+			MaxBackoff:                  getDuration("RETRY_MAX_BACKOFF", 10*time.Second),
+			IdempotencyTTL:              getDuration("IDEMPOTENCY_TTL", 24*time.Hour),
+			RateLimitDeferThreshold:     getInt("RATE_LIMIT_DEFER_THRESHOLD", 3),
+			RateLimitDeferTemplates:     getLowerCSVOrDefault("RATE_LIMIT_DEFER_TEMPLATES", []string{"promotion", "pazlo_promotion", "campaign"}),
+			RateLimitDeferNextDayHourUT: getInt("RATE_LIMIT_DEFER_NEXT_DAY_HOUR_UTC", 1),
 		},
 		RateLimit: RateLimitConfig{
 			Enabled:       getBool("RATE_LIMIT_ENABLED", true),
@@ -395,4 +401,11 @@ func getLowerCSV(key string) []string {
 		items[i] = strings.ToLower(items[i])
 	}
 	return items
+}
+
+func getLowerCSVOrDefault(key string, fallback []string) []string {
+	if _, ok := os.LookupEnv(key); !ok {
+		return append([]string(nil), fallback...)
+	}
+	return getLowerCSV(key)
 }
