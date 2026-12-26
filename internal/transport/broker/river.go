@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,12 +28,21 @@ func (SendNotificationArgs) Kind() string { return "notification_send" }
 // AttemptHandler processes a single delivery attempt managed by River's retry scheduler.
 type AttemptHandler func(ctx context.Context, n domain.Notification, attempt, maxAttempts int) error
 
+// RateLimitDeferPolicy controls deferring matching (e.g. promotion) notifications
+// to the next day after more than MaxConsecutive429 consecutive HTTP 429 responses.
+type RateLimitDeferPolicy struct {
+	MaxConsecutive429 int      // e.g. 3 -> defer on the 4th consecutive 429; <= 0 disables deferral
+	Templates         []string // case-insensitive template keywords/names (e.g. "promotion", "campaign")
+	NextDayHourUTC    int      // UTC hour for next-day delivery (0-23, default 1 = 08:00 GMT+7)
+}
+
 // RiverConfig configures the PostgreSQL-backed River job queue broker.
 type RiverConfig struct {
-	Pool        *pgxpool.Pool
-	Concurrency int
-	MaxAttempts int
-	AutoMigrate bool
+	Pool                 *pgxpool.Pool
+	Concurrency          int
+	MaxAttempts          int
+	AutoMigrate          bool
+	RateLimitDeferPolicy RateLimitDeferPolicy
 }
 
 // RiverBroker implements Publisher and Consumer using River on PostgreSQL.
@@ -54,7 +65,83 @@ type notificationWorker struct {
 	mu             sync.RWMutex
 	handler        Handler
 	attemptHandler AttemptHandler
+	deferPolicy    RateLimitDeferPolicy
+	consecutive429 map[string]int
+	nowFn          func() time.Time
 	log            *slog.Logger
+}
+
+func (w *notificationWorker) setDeferPolicy(p RateLimitDeferPolicy) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.deferPolicy = p
+}
+
+func (w *notificationWorker) record429AndComputeSnooze(n domain.Notification, defaultSnooze time.Duration) (time.Duration, bool, int) {
+	key := n.ID
+	if key == "" {
+		return defaultSnooze, false, 1
+	}
+
+	w.mu.Lock()
+	if w.consecutive429 == nil {
+		w.consecutive429 = make(map[string]int)
+	}
+	w.consecutive429[key]++
+	count := w.consecutive429[key]
+	policy := w.deferPolicy
+	nowFn := w.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	if policy.MaxConsecutive429 > 0 && count > policy.MaxConsecutive429 && matchesDeferTemplate(n.Template, policy.Templates) {
+		delete(w.consecutive429, key)
+		w.mu.Unlock()
+		return nextDayDeferDuration(nowFn().UTC(), policy.NextDayHourUTC), true, count
+	}
+	w.mu.Unlock()
+	return defaultSnooze, false, count
+}
+
+func (w *notificationWorker) clear429Counter(id string) {
+	if id == "" {
+		return
+	}
+	w.mu.Lock()
+	delete(w.consecutive429, id)
+	w.mu.Unlock()
+}
+
+func matchesDeferTemplate(templateName string, patterns []string) bool {
+	name := strings.ToLower(strings.TrimSpace(templateName))
+	if name == "" || len(patterns) == 0 {
+		return false
+	}
+	for _, p := range patterns {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p == "" {
+			continue
+		}
+		if name == p || strings.Contains(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func nextDayDeferDuration(nowUTC time.Time, hourUTC int) time.Duration {
+	if hourUTC < 0 || hourUTC > 23 {
+		hourUTC = 1 // 08:00 GMT+7
+	}
+	tomorrow := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day()+1, hourUTC, 0, 0, 0, time.UTC)
+	// Add 0–5 min jitter to avoid thundering herd at next-day wakeup.
+	jitter := time.Duration(rand.IntN(300)) * time.Second
+	d := tomorrow.Sub(nowUTC) + jitter
+	if d < time.Hour {
+		d = 24*time.Hour + jitter
+	}
+	return d
 }
 
 func (w *notificationWorker) Work(ctx context.Context, job *river.Job[SendNotificationArgs]) error {
@@ -73,19 +160,34 @@ func (w *notificationWorker) Work(ctx context.Context, job *river.Job[SendNotifi
 	}
 
 	if err == nil {
+		w.clear429Counter(job.Args.Notification.ID)
 		return nil
 	}
 	if snooze, ok := domain.RateLimitRetryAfter(err); ok {
-		w.log.Warn("snoozing river job due to provider rate limit (429)",
-			"job_id", job.ID,
-			"notification_id", job.Args.Notification.ID,
-			"channel", job.Args.Notification.Channel,
-			"attempt", job.Attempt,
-			"snooze", snooze.String(),
-			"error", err,
-		)
-		return river.JobSnooze(snooze)
+		effectiveSnooze, deferred, count := w.record429AndComputeSnooze(job.Args.Notification, snooze)
+		if deferred {
+			w.log.Warn("deferring promotion notification to next day after consecutive 429s",
+				"job_id", job.ID,
+				"notification_id", job.Args.Notification.ID,
+				"template", job.Args.Notification.Template,
+				"consecutive_429", count,
+				"defer_for", effectiveSnooze.Round(time.Second).String(),
+				"scheduled_at", time.Now().UTC().Add(effectiveSnooze).Format(time.RFC3339),
+			)
+		} else {
+			w.log.Warn("snoozing river job due to provider rate limit (429)",
+				"job_id", job.ID,
+				"notification_id", job.Args.Notification.ID,
+				"channel", job.Args.Notification.Channel,
+				"attempt", job.Attempt,
+				"consecutive_429", count,
+				"snooze", effectiveSnooze.String(),
+				"error", err,
+			)
+		}
+		return river.JobSnooze(effectiveSnooze)
 	}
+	w.clear429Counter(job.Args.Notification.ID)
 	if !domain.IsRetryable(err) {
 		w.log.Warn("cancelling river job due to permanent error",
 			"job_id", job.ID,
@@ -126,7 +228,11 @@ func NewRiverBroker(ctx context.Context, cfg RiverConfig, log *slog.Logger) (*Ri
 		}
 	}
 
-	worker := &notificationWorker{log: log}
+	worker := &notificationWorker{
+		log:            log,
+		deferPolicy:    cfg.RateLimitDeferPolicy,
+		consecutive429: make(map[string]int),
+	}
 	workers := river.NewWorkers()
 	river.AddWorker(workers, worker)
 
@@ -158,6 +264,11 @@ func (b *RiverBroker) SetAttemptHandler(fn AttemptHandler) {
 	b.worker.mu.Lock()
 	defer b.worker.mu.Unlock()
 	b.worker.attemptHandler = fn
+}
+
+// SetRateLimitDeferPolicy hot-updates the consecutive-429 next-day deferral policy.
+func (b *RiverBroker) SetRateLimitDeferPolicy(p RateLimitDeferPolicy) {
+	b.worker.setDeferPolicy(p)
 }
 
 // Publish inserts a notification job into the channel-specific River queue.

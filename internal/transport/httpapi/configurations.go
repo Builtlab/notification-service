@@ -113,11 +113,11 @@ func (s *Server) handleUpsertConfiguration(w http.ResponseWriter, r *http.Reques
 	}
 
 	var activeProviders []string
-	if s.configReload != nil && saved.CategoryCode == configstore.CategoryEmailProviders {
+	if s.configReload != nil && (saved.CategoryCode == configstore.CategoryEmailProviders || saved.CategoryCode == configstore.CategoryDelivery) {
 		if active, reloadErr := s.configReload(r.Context()); reloadErr == nil {
 			activeProviders = active
 		} else {
-			s.log.Warn("failed to reload email providers after config upsert", "error", reloadErr)
+			s.log.Warn("failed to reload runtime configs after config upsert", "error", reloadErr)
 		}
 	}
 
@@ -152,11 +152,11 @@ func (s *Server) handleUpdateConfiguration(w http.ResponseWriter, r *http.Reques
 	}
 
 	var activeProviders []string
-	if s.configReload != nil && saved.CategoryCode == configstore.CategoryEmailProviders {
+	if s.configReload != nil && (saved.CategoryCode == configstore.CategoryEmailProviders || saved.CategoryCode == configstore.CategoryDelivery) {
 		if active, reloadErr := s.configReload(r.Context()); reloadErr == nil {
 			activeProviders = active
 		} else {
-			s.log.Warn("failed to reload email providers after config update", "error", reloadErr)
+			s.log.Warn("failed to reload runtime configs after config update", "error", reloadErr)
 		}
 	}
 
