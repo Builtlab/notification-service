@@ -243,7 +243,9 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context, n domain.Notification, att
 	})
 
 	finalStatus := domain.StatusFailed
-	if retryable && attempt < maxAttempts {
+	if _, rateLimited := domain.RateLimitRetryAfter(err); rateLimited {
+		finalStatus = domain.StatusQueued
+	} else if retryable && attempt < maxAttempts {
 		finalStatus = domain.StatusQueued
 	}
 	d.saveRecord(ctx, n, rendered.Subject, domain.SendResult{
@@ -296,6 +298,107 @@ func (d *Dispatcher) GetStatus(ctx context.Context, id string) (domain.SendResul
 		return domain.SendResult{}, domain.ErrNotificationNotFound
 	}
 	return res, nil
+}
+
+// Retry re-enqueues a failed notification for delivery using its persisted payload.
+func (d *Dispatcher) Retry(ctx context.Context, id string) (domain.SendResult, error) {
+	n, existing, ok, err := d.store.GetPayload(ctx, id)
+	if err != nil {
+		return domain.SendResult{}, err
+	}
+	if !ok {
+		return domain.SendResult{}, domain.ErrNotificationNotFound
+	}
+	if existing.Status != domain.StatusFailed {
+		return existing, fmt.Errorf("%w: notification %s has status %q (only failed notifications can be retried)", domain.ErrRetryNotAllowed, id, existing.Status)
+	}
+
+	n.ID = id
+	n.ScheduledAt = nil
+	if n.CreatedAt.IsZero() {
+		n.CreatedAt = existing.CreatedAt
+	}
+
+	rendered, err := d.render(ctx, n)
+	if err != nil {
+		return existing, err
+	}
+
+	if d.publisher != nil {
+		n.Async = true
+		queued := domain.SendResult{
+			NotificationID: id,
+			Channel:        n.Channel,
+			Provider:       existing.Provider,
+			Status:         domain.StatusQueued,
+			Attempts:       existing.Attempts,
+			Error:          "",
+			CreatedAt:      existing.CreatedAt,
+			UpdatedAt:      time.Now().UTC(),
+		}
+		if err := d.publisher.Publish(ctx, n); err != nil {
+			queued.Status = domain.StatusFailed
+			queued.Error = err.Error()
+			queued.UpdatedAt = time.Now().UTC()
+			d.saveRecord(ctx, n, rendered.Subject, queued, true)
+			return queued, err
+		}
+		d.saveRecord(ctx, n, rendered.Subject, queued, true)
+		return queued, nil
+	}
+
+	return d.deliverWithRetry(ctx, n, rendered)
+}
+
+// RetryFailed re-enqueues multiple failed notifications by explicit IDs or by trace_id/app_id filter.
+func (d *Dispatcher) RetryFailed(ctx context.Context, ids []string, traceID, appID string, limit int) ([]BatchItemResult, error) {
+	targetIDs := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		targetIDs = append(targetIDs, id)
+	}
+
+	if len(targetIDs) == 0 {
+		if limit <= 0 || limit > 100 {
+			limit = 100
+		}
+		items, err := d.store.List(ctx, ListFilter{
+			TraceID: strings.TrimSpace(traceID),
+			AppID:   strings.TrimSpace(appID),
+			Status:  domain.StatusFailed,
+			Limit:   limit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			targetIDs = append(targetIDs, item.NotificationID)
+		}
+	}
+
+	results := make([]BatchItemResult, len(targetIDs))
+	for i, id := range targetIDs {
+		res, err := d.Retry(ctx, id)
+		if err != nil {
+			results[i] = BatchItemResult{Index: i, Error: err.Error()}
+			if res.NotificationID != "" {
+				r := res
+				results[i].Result = &r
+			}
+			continue
+		}
+		r := res
+		results[i] = BatchItemResult{Index: i, Result: &r}
+	}
+	return results, nil
 }
 
 // ListNotifications returns notification delivery history matching filter.
@@ -505,6 +608,7 @@ failed:
 }
 
 func (d *Dispatcher) saveRecord(ctx context.Context, n domain.Notification, subject string, res domain.SendResult, final bool) {
+	payloadCopy := n
 	if err := d.store.Save(ctx, NotificationRecord{
 		Result:         res,
 		TraceID:        n.TraceID,
@@ -516,6 +620,7 @@ func (d *Dispatcher) saveRecord(ctx context.Context, n domain.Notification, subj
 		Template:       n.Template,
 		Subject:        subject,
 		Metadata:       n.Metadata,
+		Payload:        &payloadCopy,
 		Final:          final,
 	}); err != nil {
 		d.log.Warn("failed to persist notification record", "notification_id", res.NotificationID, "error", err)

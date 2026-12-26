@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -147,10 +148,15 @@ func (s *ResendSender) Send(ctx context.Context, msg domain.RenderedMessage) (do
 				errMsg = rResp.Message
 			}
 		}
+		var retryAfter time.Duration
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+		}
 		return domain.SendResult{}, &domain.DeliveryError{
 			Provider:   s.Name(),
 			StatusCode: resp.StatusCode,
 			Retryable:  retryable,
+			RetryAfter: retryAfter,
 			Err:        fmt.Errorf("resend api error: %s", errMsg),
 		}
 	}
@@ -163,4 +169,20 @@ func (s *ResendSender) Send(ctx context.Context, msg domain.RenderedMessage) (do
 		Status:            domain.StatusSent,
 		UpdatedAt:         time.Now().UTC(),
 	}, nil
+}
+
+func parseRetryAfterHeader(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 2 * time.Second
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 2 * time.Second
 }

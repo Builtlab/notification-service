@@ -17,6 +17,7 @@ import (
 const (
 	ActionNotificationSend      = "notification.send"
 	ActionNotificationBatchSend = "notification.batch_send"
+	ActionNotificationRetry     = "notification.retry"
 	ActionNotificationList      = "notification.list"
 	ActionNotificationGet       = "notification.get"
 	ActionTemplateUpsert        = "template.upsert"

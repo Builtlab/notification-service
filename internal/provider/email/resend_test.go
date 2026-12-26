@@ -108,3 +108,34 @@ func TestResendSender_ErrorClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestResendSender_429RetryAfter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"statusCode":429,"name":"rate_limit_exceeded","message":"Too many requests"}`))
+	}))
+	defer srv.Close()
+
+	sender := NewResendSender(ResendConfig{
+		APIKey:      "re_test_secret",
+		BaseURL:     srv.URL,
+		DefaultFrom: "no-reply@builtlab.io.vn",
+		HTTPClient:  srv.Client(),
+	})
+
+	_, err := sender.Send(context.Background(), domain.RenderedMessage{
+		NotificationID: "ntf_429",
+		Channel:        domain.ChannelEmail,
+		Recipient:      domain.Recipient{Email: "user@example.com"},
+		Subject:        "Hi",
+		BodyText:       "Body",
+	})
+	d, ok := domain.RateLimitRetryAfter(err)
+	if !ok {
+		t.Fatalf("expected RateLimitRetryAfter=true, got false (err=%v)", err)
+	}
+	if d.Seconds() != 5 {
+		t.Fatalf("expected 5s retry-after, got %v", d)
+	}
+}

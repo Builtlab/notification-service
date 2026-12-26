@@ -3,6 +3,8 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"time"
 )
 
 var (
@@ -13,6 +15,7 @@ var (
 	ErrTemplateRender        = errors.New("notification template render failed")
 	ErrNotificationNotFound  = errors.New("notification not found")
 	ErrQueueFull             = errors.New("notification queue is full")
+	ErrRetryNotAllowed       = errors.New("notification cannot be retried")
 )
 
 // DeliveryError wraps provider delivery failures with retry classification.
@@ -22,6 +25,7 @@ type DeliveryError struct {
 	Provider   string
 	StatusCode int
 	Retryable  bool
+	RetryAfter time.Duration
 	Err        error
 }
 
@@ -46,4 +50,24 @@ func IsRetryable(err error) bool {
 		return de.Retryable
 	}
 	return false
+}
+
+// RateLimitRetryAfter reports whether err is a provider HTTP 429 rate-limit error
+// and returns the recommended snooze duration before trying again.
+func RateLimitRetryAfter(err error) (time.Duration, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var de *DeliveryError
+	if !errors.As(err, &de) || de.StatusCode != http.StatusTooManyRequests || !de.Retryable {
+		return 0, false
+	}
+	d := de.RetryAfter
+	if d < 2*time.Second {
+		d = 2 * time.Second
+	}
+	if d > 60*time.Second {
+		d = 60 * time.Second
+	}
+	return d, true
 }

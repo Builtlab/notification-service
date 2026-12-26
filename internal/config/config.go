@@ -175,8 +175,8 @@ func Load() (Config, error) {
 			Enabled:       getBool("RATE_LIMIT_ENABLED", true),
 			RPS:           getFloat("RATE_LIMIT_RPS", 50),
 			Burst:         getInt("RATE_LIMIT_BURST", 100),
-			ProviderRPS:   getFloat("PROVIDER_RATE_LIMIT_RPS", 20),
-			ProviderBurst: getInt("PROVIDER_RATE_LIMIT_BURST", 40),
+			ProviderRPS:   getFloat("PROVIDER_RATE_LIMIT_RPS", 8),
+			ProviderBurst: getInt("PROVIDER_RATE_LIMIT_BURST", 2),
 		},
 	}
 
