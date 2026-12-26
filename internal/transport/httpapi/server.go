@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuDaMyker/notification-service/internal/apikey"
 	"github.com/QuDaMyker/notification-service/internal/audit"
+	"github.com/QuDaMyker/notification-service/internal/configstore"
 	"github.com/QuDaMyker/notification-service/internal/domain"
 	"github.com/QuDaMyker/notification-service/internal/service"
 )
@@ -23,11 +24,13 @@ const (
 
 // Server exposes the HTTP REST API for notification-service.
 type Server struct {
-	dispatcher *service.Dispatcher
-	auditLog   *audit.Logger
-	keyManager *apikey.Manager
-	log        *slog.Logger
-	handler    http.Handler
+	dispatcher   *service.Dispatcher
+	auditLog     *audit.Logger
+	keyManager   *apikey.Manager
+	configStore  configstore.Store
+	configReload ConfigReloadFunc
+	log          *slog.Logger
+	handler      http.Handler
 }
 
 // NewServer creates an HTTP handler with routes and middleware configured.
@@ -45,10 +48,12 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 		}
 	}
 	s := &Server{
-		dispatcher: dispatcher,
-		auditLog:   auditLog,
-		keyManager: cfg.keyManager,
-		log:        log,
+		dispatcher:   dispatcher,
+		auditLog:     auditLog,
+		keyManager:   cfg.keyManager,
+		configStore:  cfg.configStore,
+		configReload: cfg.configReload,
+		log:          log,
 	}
 
 	mux := http.NewServeMux()
@@ -76,6 +81,13 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 	mux.HandleFunc("PUT /api/v1/admin/api-keys/{id}", s.handleUpdateAPIKey)
 	mux.HandleFunc("POST /api/v1/admin/api-keys/{id}/rotate", s.handleRotateAPIKey)
 	mux.HandleFunc("DELETE /api/v1/admin/api-keys/{id}", s.handleRevokeAPIKey)
+	mux.HandleFunc("GET /api/v1/admin/config-categories", s.handleListConfigCategories)
+	mux.HandleFunc("POST /api/v1/admin/config-categories", s.handleUpsertConfigCategory)
+	mux.HandleFunc("GET /api/v1/admin/configurations", s.handleListConfigurations)
+	mux.HandleFunc("POST /api/v1/admin/configurations", s.handleUpsertConfiguration)
+	mux.HandleFunc("PUT /api/v1/admin/configurations/{id}", s.handleUpdateConfiguration)
+	mux.HandleFunc("DELETE /api/v1/admin/configurations/{id}", s.handleDeleteConfiguration)
+	mux.HandleFunc("POST /api/v1/admin/configurations/reload", s.handleReloadConfigurations)
 
 	// Compose middleware chain: requestID -> recover -> logging -> audit -> auth -> rateLimit -> mux.
 	// Running auth before rateLimit binds per-service DB quotas to the authenticated app_id.

@@ -20,6 +20,7 @@ type Config struct {
 	Cloudflare CloudflareConfig
 	Resend     ResendConfig
 	Mailjet    MailjetConfig
+	Mailrelay  MailrelayConfig
 	SMTP       SMTPConfig
 	Templates  TemplatesConfig
 	Broker     BrokerConfig
@@ -90,6 +91,12 @@ type ResendConfig struct {
 type MailjetConfig struct {
 	APIKey      string
 	SecretKey   string
+	BaseURL     string
+	HTTPTimeout time.Duration
+}
+
+type MailrelayConfig struct {
+	APIKey      string
 	BaseURL     string
 	HTTPTimeout time.Duration
 }
@@ -178,6 +185,11 @@ func Load() (Config, error) {
 			BaseURL:     strings.TrimRight(getEnv("MAILJET_API_BASE_URL", "https://api.mailjet.com"), "/"),
 			HTTPTimeout: getDuration("MAILJET_HTTP_TIMEOUT", 10*time.Second),
 		},
+		Mailrelay: MailrelayConfig{
+			APIKey:      getEnv("MAILRELAY_API_KEY", ""),
+			BaseURL:     strings.TrimRight(getEnv("MAILRELAY_API_BASE_URL", ""), "/"),
+			HTTPTimeout: getDuration("MAILRELAY_HTTP_TIMEOUT", 10*time.Second),
+		},
 		SMTP: SMTPConfig{
 			Host:     getEnv("SMTP_HOST", "smtp.mx.cloudflare.net"),
 			Port:     getInt("SMTP_PORT", 465),
@@ -235,6 +247,10 @@ func (c Config) Validate() error {
 			if c.Mailjet.APIKey == "" || c.Mailjet.SecretKey == "" {
 				return fmt.Errorf("MAILJET_API_KEY and MAILJET_SECRET_KEY are required when using mailjet provider")
 			}
+		case "mailrelay":
+			if c.Mailrelay.APIKey == "" || c.Mailrelay.BaseURL == "" {
+				return fmt.Errorf("MAILRELAY_API_KEY and MAILRELAY_API_BASE_URL are required when using mailrelay provider")
+			}
 		case "smtp":
 			if c.SMTP.Host == "" {
 				return fmt.Errorf("SMTP_HOST is required when using smtp provider")
@@ -250,7 +266,7 @@ func (c Config) Validate() error {
 		case "log":
 			// Dry-run logger provider requires no credentials.
 		default:
-			return fmt.Errorf("unsupported email provider %q (allowed: cloudflare, resend, mailjet, smtp, log)", provider)
+			return fmt.Errorf("unsupported email provider %q (allowed: cloudflare, resend, mailjet, mailrelay, smtp, log)", provider)
 		}
 	}
 
