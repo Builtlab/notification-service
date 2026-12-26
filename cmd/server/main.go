@@ -164,6 +164,7 @@ func run() error {
 		riverBroker, err = broker.NewRiverBroker(ctx, broker.RiverConfig{
 			Pool:                 pgStore.Pool(),
 			Concurrency:          cfg.Broker.Concurrency,
+			BulkConcurrency:      cfg.Broker.BulkConcurrency,
 			MaxAttempts:          cfg.Broker.MaxRetries,
 			AutoMigrate:          cfg.Database.AutoMigrate,
 			RateLimitDeferPolicy: defaultDeferPolicy,
@@ -289,7 +290,7 @@ func buildEmailSenderChain(cfg config.Config, limiter ratelimit.QuotaLimiter, lo
 		}
 		senders = append(senders, s)
 	}
-	return channel.NewFallbackSender(senders, log), nil
+	return channel.NewFallbackSenderWithCooldown(senders, cfg.RateLimit.ProviderQuotaCooldown, log), nil
 }
 
 func buildSingleEmailSender(name string, cfg config.Config, log *slog.Logger) (channel.Sender, error) {
@@ -383,7 +384,7 @@ func buildEmailSenderFromStore(
 	if len(senders) == 0 {
 		return nil, nil, nil
 	}
-	return channel.NewFallbackSender(senders, log), names, nil
+	return channel.NewFallbackSenderWithCooldown(senders, baseCfg.RateLimit.ProviderQuotaCooldown, log), names, nil
 }
 
 func applyProviderOverrides(cfg config.Config, provider string, v map[string]any) config.Config {

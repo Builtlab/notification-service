@@ -41,7 +41,7 @@ func NewResendSender(cfg ResendConfig) *ResendSender {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: cfg.HTTPTimeout}
+		client = newPooledHTTPClient(cfg.HTTPTimeout)
 	}
 	return &ResendSender{
 		cfg:    cfg,
@@ -169,6 +169,135 @@ func (s *ResendSender) Send(ctx context.Context, msg domain.RenderedMessage) (do
 		Status:            domain.StatusSent,
 		UpdatedAt:         time.Now().UTC(),
 	}, nil
+}
+
+// MaxBatchSize returns Resend's native /emails/batch maximum (100 emails per HTTP call).
+func (s *ResendSender) MaxBatchSize() int { return 100 }
+
+type resendBatchResponse struct {
+	Data       []struct{ ID string `json:"id"` } `json:"data"`
+	StatusCode int                               `json:"statusCode"`
+	Name       string                            `json:"name"`
+	Message    string                            `json:"message"`
+}
+
+// SendBatch dispatches up to 100 emails in a single Resend POST /emails/batch request.
+func (s *ResendSender) SendBatch(ctx context.Context, msgs []domain.RenderedMessage) ([]domain.SendResult, []error) {
+	results := make([]domain.SendResult, len(msgs))
+	errs := make([]error, len(msgs))
+	if len(msgs) == 0 {
+		return results, errs
+	}
+	if len(msgs) == 1 {
+		results[0], errs[0] = s.Send(ctx, msgs[0])
+		return results, errs
+	}
+
+	failAll := func(err error) ([]domain.SendResult, []error) {
+		for i := range errs {
+			errs[i] = err
+		}
+		return results, errs
+	}
+
+	payloads := make([]resendSendRequest, len(msgs))
+	for i, msg := range msgs {
+		from := formatAddress(
+			firstNonEmpty(msg.From, s.cfg.DefaultFrom),
+			firstNonEmpty(msg.FromName, s.cfg.DefaultName),
+		)
+		payloads[i] = resendSendRequest{
+			From:    from,
+			To:      []string{msg.Recipient.Email},
+			CC:      msg.Recipient.CC,
+			BCC:     msg.Recipient.BCC,
+			ReplyTo: msg.Recipient.ReplyTo,
+			Subject: msg.Subject,
+			HTML:    msg.BodyHTML,
+			Text:    msg.BodyText,
+			Headers: msg.Headers,
+		}
+	}
+
+	body, err := json.Marshal(payloads)
+	if err != nil {
+		return failAll(&domain.DeliveryError{
+			Provider:  s.Name(),
+			Retryable: false,
+			Err:       fmt.Errorf("marshal batch request: %w", err),
+		})
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.BaseURL+"/emails/batch", bytes.NewReader(body))
+	if err != nil {
+		return failAll(&domain.DeliveryError{
+			Provider:  s.Name(),
+			Retryable: false,
+			Err:       fmt.Errorf("build batch request: %w", err),
+		})
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return failAll(&domain.DeliveryError{
+			Provider:  s.Name(),
+			Retryable: true,
+			Err:       fmt.Errorf("batch http call failed: %w", err),
+		})
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return failAll(&domain.DeliveryError{
+			Provider:   s.Name(),
+			StatusCode: resp.StatusCode,
+			Retryable:  true,
+			Err:        fmt.Errorf("read batch response: %w", err),
+		})
+	}
+
+	var bResp resendBatchResponse
+	_ = json.Unmarshal(respBody, &bResp)
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || len(bResp.Data) != len(msgs) {
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		var retryAfter time.Duration
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+		}
+		errMsg := strings.TrimSpace(string(respBody))
+		if bResp.Message != "" {
+			if bResp.Name != "" {
+				errMsg = fmt.Sprintf("[%s] %s", bResp.Name, bResp.Message)
+			} else {
+				errMsg = bResp.Message
+			}
+		}
+		return failAll(&domain.DeliveryError{
+			Provider:   s.Name(),
+			StatusCode: resp.StatusCode,
+			Retryable:  retryable,
+			RetryAfter: retryAfter,
+			Err:        fmt.Errorf("resend batch api error: %s", errMsg),
+		})
+	}
+
+	now := time.Now().UTC()
+	for i, item := range bResp.Data {
+		results[i] = domain.SendResult{
+			NotificationID:    msgs[i].NotificationID,
+			Channel:           domain.ChannelEmail,
+			Provider:          s.Name(),
+			ProviderMessageID: item.ID,
+			Status:            domain.StatusSent,
+			UpdatedAt:         now,
+		}
+	}
+	return results, errs
 }
 
 func parseRetryAfterHeader(raw string) time.Duration {

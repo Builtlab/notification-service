@@ -36,10 +36,16 @@ type RateLimitDeferPolicy struct {
 	NextDayHourUTC    int      // UTC hour for next-day delivery (0-23, default 1 = 08:00 GMT+7)
 }
 
+const (
+	// QueueEmailBulk isolates promotion/campaign traffic from high-priority transactional emails (otp, welcome).
+	QueueEmailBulk = "email_bulk"
+)
+
 // RiverConfig configures the PostgreSQL-backed River job queue broker.
 type RiverConfig struct {
 	Pool                 *pgxpool.Pool
 	Concurrency          int
+	BulkConcurrency      int
 	MaxAttempts          int
 	AutoMigrate          bool
 	RateLimitDeferPolicy RateLimitDeferPolicy
@@ -209,6 +215,9 @@ func NewRiverBroker(ctx context.Context, cfg RiverConfig, log *slog.Logger) (*Ri
 	if cfg.Concurrency < 1 {
 		cfg.Concurrency = 4
 	}
+	if cfg.BulkConcurrency < 1 {
+		cfg.BulkConcurrency = max(cfg.Concurrency, 15)
+	}
 	if cfg.MaxAttempts < 1 {
 		cfg.MaxAttempts = 3
 	}
@@ -242,6 +251,7 @@ func NewRiverBroker(ctx context.Context, cfg RiverConfig, log *slog.Logger) (*Ri
 		Queues: map[string]river.QueueConfig{
 			river.QueueDefault:          {MaxWorkers: cfg.Concurrency},
 			string(domain.ChannelEmail): {MaxWorkers: cfg.Concurrency},
+			QueueEmailBulk:              {MaxWorkers: cfg.BulkConcurrency},
 			string(domain.ChannelFCM):   {MaxWorkers: cfg.Concurrency},
 			string(domain.ChannelSMS):   {MaxWorkers: cfg.Concurrency},
 		},
@@ -272,10 +282,15 @@ func (b *RiverBroker) SetRateLimitDeferPolicy(p RateLimitDeferPolicy) {
 }
 
 // Publish inserts a notification job into the channel-specific River queue.
+// Promotion/campaign/bulk emails are automatically routed to email_bulk so transactional
+// emails (otp, reset_password, welcome) stay unblocked on the priority email queue.
 func (b *RiverBroker) Publish(ctx context.Context, n domain.Notification) error {
 	queue := string(n.Channel)
 	if queue == "" {
 		queue = river.QueueDefault
+	}
+	if n.Channel == domain.ChannelEmail && b.isBulkEmail(n) {
+		queue = QueueEmailBulk
 	}
 	opts := &river.InsertOpts{
 		Queue:       queue,
@@ -290,6 +305,16 @@ func (b *RiverBroker) Publish(ctx context.Context, n domain.Notification) error 
 		return fmt.Errorf("insert river job: %w", err)
 	}
 	return nil
+}
+
+func (b *RiverBroker) isBulkEmail(n domain.Notification) bool {
+	if n.Metadata != nil && strings.EqualFold(strings.TrimSpace(n.Metadata["priority"]), "bulk") {
+		return true
+	}
+	b.worker.mu.RLock()
+	patterns := b.worker.deferPolicy.Templates
+	b.worker.mu.RUnlock()
+	return matchesDeferTemplate(n.Template, patterns)
 }
 
 // Start begins fetching and executing River jobs across all configured channel queues.

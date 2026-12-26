@@ -190,15 +190,18 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context, n domain.Notification, att
 		return err
 	}
 
-	d.saveRecord(ctx, n, rendered.Subject, domain.SendResult{
-		NotificationID: n.ID,
-		Channel:        n.Channel,
-		Provider:       sender.Name(),
-		Status:         domain.StatusSending,
-		Attempts:       attempt,
-		CreatedAt:      n.CreatedAt,
-		UpdatedAt:      time.Now().UTC(),
-	}, false)
+	// Skip intermediate "sending" DB write for bulk/promotion campaigns to cut Postgres IOPS by ~33%.
+	if !isBulkNotification(n) {
+		d.saveRecord(ctx, n, rendered.Subject, domain.SendResult{
+			NotificationID: n.ID,
+			Channel:        n.Channel,
+			Provider:       sender.Name(),
+			Status:         domain.StatusSending,
+			Attempts:       attempt,
+			CreatedAt:      n.CreatedAt,
+			UpdatedAt:      time.Now().UTC(),
+		}, false)
+	}
 
 	start := time.Now()
 	res, err := sender.Send(ctx, rendered)
@@ -273,9 +276,20 @@ type BatchItemResult struct {
 	Error  string             `json:"error,omitempty"`
 }
 
-// SendBatch dispatches multiple notifications sequentially and collects individual results.
+// SendBatch dispatches multiple notifications and collects individual results.
+// When all items are synchronous notifications for a single channel whose provider implements
+// channel.BatchSender (e.g. Resend /emails/batch or Mailjet v3.1), it uses the provider's
+// native batch HTTP API for dramatically higher throughput.
 func (d *Dispatcher) SendBatch(ctx context.Context, items []domain.Notification) []BatchItemResult {
 	results := make([]BatchItemResult, len(items))
+	if len(items) == 0 {
+		return results
+	}
+
+	if d.tryNativeProviderBatch(ctx, items, results) {
+		return results
+	}
+
 	for i, item := range items {
 		res, err := d.Send(ctx, item)
 		if err != nil {
@@ -290,6 +304,124 @@ func (d *Dispatcher) SendBatch(ctx context.Context, items []domain.Notification)
 		results[i] = BatchItemResult{Index: i, Result: &r}
 	}
 	return results
+}
+
+func (d *Dispatcher) tryNativeProviderBatch(ctx context.Context, items []domain.Notification, out []BatchItemResult) bool {
+	if len(items) < 2 {
+		return false
+	}
+	ch := items[0].Channel
+	for _, it := range items {
+		if it.Async || (it.ScheduledAt != nil && !it.ScheduledAt.IsZero()) || it.Channel != ch || it.IdempotencyKey != "" {
+			return false
+		}
+	}
+	sender, err := d.registry.Get(ch)
+	if err != nil {
+		return false
+	}
+	bs, ok := sender.(channel.BatchSender)
+	if !ok || bs.MaxBatchSize() <= 1 {
+		return false
+	}
+
+	type prepared struct {
+		idx      int
+		notif    domain.Notification
+		rendered domain.RenderedMessage
+	}
+	valid := make([]prepared, 0, len(items))
+	for i := range items {
+		n := items[i]
+		if err := n.Validate(); err != nil {
+			out[i] = BatchItemResult{Index: i, Error: err.Error()}
+			continue
+		}
+		if n.ID == "" {
+			n.ID = newNotificationID()
+		}
+		if n.CreatedAt.IsZero() {
+			n.CreatedAt = time.Now().UTC()
+		}
+		rendered, err := d.render(ctx, n)
+		if err != nil {
+			out[i] = BatchItemResult{Index: i, Error: err.Error()}
+			continue
+		}
+		valid = append(valid, prepared{idx: i, notif: n, rendered: rendered})
+	}
+	if len(valid) == 0 {
+		return true
+	}
+
+	msgs := make([]domain.RenderedMessage, len(valid))
+	for i, p := range valid {
+		msgs[i] = p.rendered
+	}
+
+	start := time.Now()
+	batchRes, batchErrs := bs.SendBatch(ctx, msgs)
+	durationMs := time.Since(start).Milliseconds()
+
+	for i, p := range valid {
+		if batchErrs[i] != nil {
+			failedRes := domain.SendResult{
+				NotificationID: p.notif.ID,
+				Channel:        p.notif.Channel,
+				Provider:       sender.Name(),
+				Status:         domain.StatusFailed,
+				Attempts:       1,
+				Error:          batchErrs[i].Error(),
+				CreatedAt:      p.notif.CreatedAt,
+				UpdatedAt:      time.Now().UTC(),
+			}
+			d.saveRecord(ctx, p.notif, p.rendered.Subject, failedRes, false)
+			d.recordAttempt(ctx, DeliveryAttempt{
+				NotificationID: p.notif.ID,
+				AttemptNumber:  1,
+				Provider:       sender.Name(),
+				Status:         domain.StatusFailed,
+				Retryable:      domain.IsRetryable(batchErrs[i]),
+				Error:          batchErrs[i].Error(),
+				DurationMs:     durationMs,
+				CreatedAt:      time.Now().UTC(),
+			})
+			r := failedRes
+			out[p.idx] = BatchItemResult{Index: p.idx, Result: &r, Error: batchErrs[i].Error()}
+			continue
+		}
+
+		res := batchRes[i]
+		res.NotificationID = p.notif.ID
+		res.Channel = p.notif.Channel
+		res.Attempts = 1
+		res.CreatedAt = p.notif.CreatedAt
+		res.UpdatedAt = time.Now().UTC()
+		res.Status = domain.StatusSent
+		if res.Provider == "" {
+			res.Provider = sender.Name()
+		}
+		d.saveRecord(ctx, p.notif, p.rendered.Subject, res, false)
+		d.recordAttempt(ctx, DeliveryAttempt{
+			NotificationID: p.notif.ID,
+			AttemptNumber:  1,
+			Provider:       res.Provider,
+			Status:         domain.StatusSent,
+			DurationMs:     durationMs,
+			CreatedAt:      time.Now().UTC(),
+		})
+		r := res
+		out[p.idx] = BatchItemResult{Index: p.idx, Result: &r}
+	}
+	return true
+}
+
+func isBulkNotification(n domain.Notification) bool {
+	if n.Metadata != nil && strings.EqualFold(strings.TrimSpace(n.Metadata["priority"]), "bulk") {
+		return true
+	}
+	t := strings.ToLower(strings.TrimSpace(n.Template))
+	return strings.Contains(t, "promotion") || strings.Contains(t, "campaign") || strings.Contains(t, "newsletter")
 }
 
 // GetStatus returns the latest known delivery result for a notification ID.

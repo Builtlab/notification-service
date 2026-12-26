@@ -43,7 +43,7 @@ func NewCloudflareSender(cfg CloudflareConfig) *CloudflareSender {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: cfg.HTTPTimeout}
+		client = newPooledHTTPClient(cfg.HTTPTimeout)
 	}
 	return &CloudflareSender{
 		cfg:    cfg,

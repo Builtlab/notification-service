@@ -91,3 +91,34 @@ func TestMailjetSender_429AndErrors(t *testing.T) {
 		t.Fatalf("RateLimitRetryAfter() = (%v, %v), want (7s, true); err=%v", d, ok, err)
 	}
 }
+
+func TestMailjetSender_SendBatch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v3.1/send" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Messages":[{"Status":"success","To":[{"Email":"a@example.com","MessageUUID":"mj-1"}]},{"Status":"error","Errors":[{"ErrorCode":"MJ-001","ErrorMessage":"bad recipient"}]}]}`))
+	}))
+	defer srv.Close()
+
+	sender := NewMailjetSender(MailjetConfig{
+		APIKey:      "k",
+		SecretKey:   "s",
+		BaseURL:     srv.URL,
+		DefaultFrom: "no-reply@builtlab.io.vn",
+		HTTPClient:  srv.Client(),
+	})
+
+	results, errs := sender.SendBatch(context.Background(), []domain.RenderedMessage{
+		{NotificationID: "ntf_1", Channel: domain.ChannelEmail, Recipient: domain.Recipient{Email: "a@example.com"}, Subject: "A", BodyText: "A"},
+		{NotificationID: "ntf_2", Channel: domain.ChannelEmail, Recipient: domain.Recipient{Email: "bad@example.com"}, Subject: "B", BodyText: "B"},
+	})
+	if errs[0] != nil || results[0].ProviderMessageID != "mj-1" {
+		t.Fatalf("item 0 unexpected: res=%+v err=%v", results[0], errs[0])
+	}
+	if errs[1] == nil {
+		t.Fatalf("expected item 1 error, got nil")
+	}
+}
