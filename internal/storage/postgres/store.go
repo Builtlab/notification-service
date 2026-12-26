@@ -648,6 +648,11 @@ func (s *Store) List(ctx context.Context, filter service.ListFilter) ([]service.
 		args = append(args, string(filter.Status))
 		argIdx++
 	}
+	if filter.Provider != "" {
+		conds = append(conds, fmt.Sprintf("provider = $%d", argIdx))
+		args = append(args, filter.Provider)
+		argIdx++
+	}
 
 	q := `
 		SELECT id, trace_id, app_id, channel, recipient_email, recipient_phone, template, subject,

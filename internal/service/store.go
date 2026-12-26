@@ -97,12 +97,13 @@ type MetricsReport struct {
 
 // ListFilter filters notification history queries.
 type ListFilter struct {
-	TraceID string
-	AppID   string
-	Channel domain.Channel
-	Status  domain.Status
-	Limit   int
-	Offset  int
+	TraceID  string
+	AppID    string
+	Channel  domain.Channel
+	Status   domain.Status
+	Provider string
+	Limit    int
+	Offset   int
 }
 
 // NotificationSummary is returned by notification history listing endpoints.
@@ -354,6 +355,9 @@ func (s *MemoryStore) List(_ context.Context, filter ListFilter) ([]Notification
 			continue
 		}
 		if filter.Status != "" && rec.Result.Status != filter.Status {
+			continue
+		}
+		if filter.Provider != "" && rec.Result.Provider != filter.Provider {
 			continue
 		}
 		all = append(all, NotificationSummary{
