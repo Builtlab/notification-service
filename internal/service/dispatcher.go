@@ -212,10 +212,14 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context, n domain.Notification, att
 		res.UpdatedAt = time.Now().UTC()
 		res.Status = domain.StatusSent
 		d.saveRecord(ctx, n, rendered.Subject, res, false)
+		attemptProvider := res.Provider
+		if attemptProvider == "" {
+			attemptProvider = sender.Name()
+		}
 		d.recordAttempt(ctx, DeliveryAttempt{
 			NotificationID: n.ID,
 			AttemptNumber:  attempt,
-			Provider:       sender.Name(),
+			Provider:       attemptProvider,
 			Status:         domain.StatusSent,
 			DurationMs:     durationMs,
 			CreatedAt:      time.Now().UTC(),
@@ -534,10 +538,14 @@ func (d *Dispatcher) deliverWithRetry(ctx context.Context, n domain.Notification
 			res.UpdatedAt = time.Now().UTC()
 			res.Status = domain.StatusSent
 			d.saveRecord(ctx, n, msg.Subject, res, true)
+			attemptProvider := res.Provider
+			if attemptProvider == "" {
+				attemptProvider = sender.Name()
+			}
 			d.recordAttempt(ctx, DeliveryAttempt{
 				NotificationID: n.ID,
 				AttemptNumber:  attempt,
-				Provider:       sender.Name(),
+				Provider:       attemptProvider,
 				Status:         domain.StatusSent,
 				DurationMs:     durationMs,
 				CreatedAt:      time.Now().UTC(),

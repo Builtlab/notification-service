@@ -67,16 +67,18 @@ func run() error {
 	}
 
 	registry := channel.NewRegistry()
-	emailSender, err := buildEmailSender(cfg, log)
-	if err != nil {
-		return err
-	}
+	var providerLimiter ratelimit.QuotaLimiter
 	if cfg.RateLimit.ProviderRPS > 0 {
 		if redisClient != nil {
-			emailSender = channel.WrapWithLimiter(emailSender, ratelimit.NewRedisLimiter(redisClient, "ntf:rl:provider:", cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst, log))
+			providerLimiter = ratelimit.NewRedisLimiter(redisClient, "ntf:rl:provider:", cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst, log)
 		} else {
-			emailSender = channel.WrapWithRateLimit(emailSender, cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst)
+			providerLimiter = ratelimit.New(cfg.RateLimit.ProviderRPS, cfg.RateLimit.ProviderBurst)
 		}
+	}
+
+	emailSender, err := buildEmailSenderChain(cfg, providerLimiter, log)
+	if err != nil {
+		return err
 	}
 	registry.Register(emailSender)
 
@@ -227,8 +229,24 @@ func run() error {
 	return nil
 }
 
-func buildEmailSender(cfg config.Config, log *slog.Logger) (channel.Sender, error) {
-	switch cfg.Email.Provider {
+func buildEmailSenderChain(cfg config.Config, limiter ratelimit.QuotaLimiter, log *slog.Logger) (channel.Sender, error) {
+	providers := cfg.Email.EffectiveProviders()
+	senders := make([]channel.Sender, 0, len(providers))
+	for _, name := range providers {
+		s, err := buildSingleEmailSender(name, cfg, log)
+		if err != nil {
+			return nil, err
+		}
+		if limiter != nil {
+			s = channel.WrapWithLimiter(s, limiter)
+		}
+		senders = append(senders, s)
+	}
+	return channel.NewFallbackSender(senders, log), nil
+}
+
+func buildSingleEmailSender(name string, cfg config.Config, log *slog.Logger) (channel.Sender, error) {
+	switch name {
 	case "cloudflare":
 		return emailprovider.NewCloudflareSender(emailprovider.CloudflareConfig{
 			AccountID:   cfg.Cloudflare.AccountID,
@@ -246,6 +264,15 @@ func buildEmailSender(cfg config.Config, log *slog.Logger) (channel.Sender, erro
 			DefaultFrom: cfg.Email.DefaultFrom,
 			DefaultName: cfg.Email.DefaultFromName,
 		}), nil
+	case "mailjet":
+		return emailprovider.NewMailjetSender(emailprovider.MailjetConfig{
+			APIKey:      cfg.Mailjet.APIKey,
+			SecretKey:   cfg.Mailjet.SecretKey,
+			BaseURL:     cfg.Mailjet.BaseURL,
+			HTTPTimeout: cfg.Mailjet.HTTPTimeout,
+			DefaultFrom: cfg.Email.DefaultFrom,
+			DefaultName: cfg.Email.DefaultFromName,
+		}), nil
 	case "smtp":
 		return emailprovider.NewSMTPSender(emailprovider.SMTPConfig{
 			Host:        cfg.SMTP.Host,
@@ -260,6 +287,6 @@ func buildEmailSender(cfg config.Config, log *slog.Logger) (channel.Sender, erro
 	case "log":
 		return emailprovider.NewLogSender(log, cfg.Email.DefaultFrom), nil
 	default:
-		return nil, fmt.Errorf("unsupported email provider: %s", cfg.Email.Provider)
+		return nil, fmt.Errorf("unsupported email provider: %s", name)
 	}
 }
