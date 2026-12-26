@@ -275,12 +275,13 @@ func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request)
 	offset, _ := strconv.Atoi(q.Get("offset"))
 
 	items, err := s.dispatcher.ListNotifications(r.Context(), service.ListFilter{
-		TraceID: strings.TrimSpace(q.Get("trace_id")),
-		AppID:   strings.TrimSpace(q.Get("app_id")),
-		Channel: domain.Channel(strings.TrimSpace(q.Get("channel"))),
-		Status:  domain.Status(strings.TrimSpace(q.Get("status"))),
-		Limit:   limit,
-		Offset:  offset,
+		TraceID:  strings.TrimSpace(q.Get("trace_id")),
+		AppID:    strings.TrimSpace(q.Get("app_id")),
+		Channel:  domain.Channel(strings.TrimSpace(q.Get("channel"))),
+		Status:   domain.Status(strings.TrimSpace(q.Get("status"))),
+		Provider: strings.TrimSpace(q.Get("provider")),
+		Limit:    limit,
+		Offset:   offset,
 	})
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "LIST_FAILED", err.Error())
