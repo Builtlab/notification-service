@@ -75,6 +75,7 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 	mux.HandleFunc("GET /api/v1/audit-logs", s.handleListAuditLogs)
 	mux.HandleFunc("GET /api/v1/admin/metrics", s.handleGetMetrics)
+	mux.HandleFunc("GET /api/v1/admin/batches", s.handleListBatches)
 	mux.HandleFunc("POST /api/v1/admin/api-keys", s.handleCreateAPIKey)
 	mux.HandleFunc("GET /api/v1/admin/api-keys", s.handleListAPIKeys)
 	mux.HandleFunc("GET /api/v1/admin/api-keys/{id}", s.handleGetAPIKey)
@@ -379,14 +380,39 @@ func (s *Server) handleRetryFailed(w http.ResponseWriter, r *http.Request) {
 			failed++
 		}
 	}
+	queued := len(results) - failed
 	s.recordAudit(r, req.AppID, audit.ActionNotificationRetry, audit.ResourceNotification, "", audit.OutcomeSuccess, http.StatusOK, "", map[string]any{
 		"count":    len(results),
+		"queued":   queued,
 		"failed":   failed,
 		"trace_id": req.TraceID,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count":   len(results),
+		"queued":  queued,
+		"failed":  failed,
 		"results": results,
+	})
+}
+
+func (s *Server) handleListBatches(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+
+	batches, err := s.dispatcher.ListBatches(r.Context(), service.BatchFilter{
+		AppID:    strings.TrimSpace(q.Get("app_id")),
+		Template: strings.TrimSpace(q.Get("template")),
+		Limit:    limit,
+		Offset:   offset,
+	})
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "LIST_BATCHES_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":   len(batches),
+		"batches": batches,
 	})
 }
 

@@ -700,3 +700,75 @@ func (s *Store) List(ctx context.Context, filter service.ListFilter) ([]service.
 	}
 	return out, rows.Err()
 }
+
+// ListBatches aggregates notifications by trace_id so operators can inspect per-batch
+// sent/failed/queued totals and target retries to a specific batch.
+func (s *Store) ListBatches(ctx context.Context, filter service.BatchFilter) ([]service.BatchSummary, error) {
+	limit := filter.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	var conds = []string{"trace_id <> ''"}
+	var args []any
+	argIdx := 1
+
+	if filter.AppID != "" {
+		conds = append(conds, fmt.Sprintf("app_id = $%d", argIdx))
+		args = append(args, filter.AppID)
+		argIdx++
+	}
+	if filter.Template != "" {
+		conds = append(conds, fmt.Sprintf("template = $%d", argIdx))
+		args = append(args, filter.Template)
+		argIdx++
+	}
+
+	q := fmt.Sprintf(`
+		SELECT
+			trace_id,
+			COALESCE(MAX(app_id), '') AS app_id,
+			COALESCE(MAX(template), '') AS template,
+			COALESCE(MAX(subject), '') AS subject,
+			COALESCE(MAX(channel), 'email') AS channel,
+			COUNT(*)::bigint AS total,
+			COUNT(*) FILTER (WHERE status = 'sent')::bigint AS sent,
+			COUNT(*) FILTER (WHERE status = 'failed')::bigint AS failed,
+			COUNT(*) FILTER (WHERE status = 'queued')::bigint AS queued,
+			COUNT(*) FILTER (WHERE status = 'sending')::bigint AS sending,
+			MIN(created_at) AS created_at,
+			MAX(updated_at) AS updated_at
+		FROM notifications
+		WHERE %s
+		GROUP BY trace_id
+		ORDER BY MAX(created_at) DESC
+		LIMIT $%d OFFSET $%d
+	`, strings.Join(conds, " AND "), argIdx, argIdx+1)
+	args = append(args, limit, offset)
+
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]service.BatchSummary, 0, limit)
+	for rows.Next() {
+		var b service.BatchSummary
+		var ch string
+		if err := rows.Scan(
+			&b.TraceID, &b.AppID, &b.Template, &b.Subject, &ch,
+			&b.Total, &b.Sent, &b.Failed, &b.Queued, &b.Sending,
+			&b.CreatedAt, &b.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		b.Channel = domain.Channel(ch)
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}

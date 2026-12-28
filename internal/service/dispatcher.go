@@ -436,6 +436,8 @@ func (d *Dispatcher) GetStatus(ctx context.Context, id string) (domain.SendResul
 	return res, nil
 }
 
+const maxManualRetries = 5
+
 // Retry re-enqueues a failed notification for delivery using its persisted payload.
 func (d *Dispatcher) Retry(ctx context.Context, id string) (domain.SendResult, error) {
 	n, existing, ok, err := d.store.GetPayload(ctx, id)
@@ -447,6 +449,9 @@ func (d *Dispatcher) Retry(ctx context.Context, id string) (domain.SendResult, e
 	}
 	if existing.Status != domain.StatusFailed {
 		return existing, fmt.Errorf("%w: notification %s has status %q (only failed notifications can be retried)", domain.ErrRetryNotAllowed, id, existing.Status)
+	}
+	if existing.Attempts >= maxManualRetries {
+		return existing, fmt.Errorf("%w: notification %s reached maximum manual retry limit (%d)", domain.ErrRetryNotAllowed, id, maxManualRetries)
 	}
 
 	n.ID = id
@@ -460,6 +465,7 @@ func (d *Dispatcher) Retry(ctx context.Context, id string) (domain.SendResult, e
 		return existing, err
 	}
 
+	nextAttempt := existing.Attempts + 1
 	if d.publisher != nil {
 		n.Async = true
 		queued := domain.SendResult{
@@ -467,7 +473,7 @@ func (d *Dispatcher) Retry(ctx context.Context, id string) (domain.SendResult, e
 			Channel:        n.Channel,
 			Provider:       existing.Provider,
 			Status:         domain.StatusQueued,
-			Attempts:       existing.Attempts,
+			Attempts:       nextAttempt,
 			Error:          "",
 			CreatedAt:      existing.CreatedAt,
 			UpdatedAt:      time.Now().UTC(),
@@ -476,10 +482,10 @@ func (d *Dispatcher) Retry(ctx context.Context, id string) (domain.SendResult, e
 			queued.Status = domain.StatusFailed
 			queued.Error = err.Error()
 			queued.UpdatedAt = time.Now().UTC()
-			d.saveRecord(ctx, n, rendered.Subject, queued, true)
+			d.saveRecord(ctx, n, rendered.Subject, queued, false)
 			return queued, err
 		}
-		d.saveRecord(ctx, n, rendered.Subject, queued, true)
+		d.saveRecord(ctx, n, rendered.Subject, queued, false)
 		return queued, nil
 	}
 
@@ -540,6 +546,11 @@ func (d *Dispatcher) RetryFailed(ctx context.Context, ids []string, traceID, app
 // ListNotifications returns notification delivery history matching filter.
 func (d *Dispatcher) ListNotifications(ctx context.Context, filter ListFilter) ([]NotificationSummary, error) {
 	return d.store.List(ctx, filter)
+}
+
+// ListBatches returns aggregated per-trace_id batch summaries.
+func (d *Dispatcher) ListBatches(ctx context.Context, filter BatchFilter) ([]BatchSummary, error) {
+	return d.store.ListBatches(ctx, filter)
 }
 
 // ListAttempts returns delivery attempts for a given notification ID.

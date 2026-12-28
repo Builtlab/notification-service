@@ -163,6 +163,7 @@ func (f *FallbackSender) recordFailure(provider string, err error) {
 func isQuotaExceededMessage(lower string) bool {
 	return strings.Contains(lower, "daily_quota_exceeded") ||
 		strings.Contains(lower, "daily sending limit") ||
+		strings.Contains(lower, "temporary sending limit") ||
 		strings.Contains(lower, "monthly_quota") ||
 		strings.Contains(lower, "quota exceeded") ||
 		strings.Contains(lower, "sending quota")

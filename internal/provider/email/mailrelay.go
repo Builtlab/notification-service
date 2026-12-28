@@ -142,18 +142,28 @@ func (s *MailrelaySender) Send(ctx context.Context, msg domain.RenderedMessage) 
 	_ = json.Unmarshal(respBody, &mrResp)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		var retryAfter time.Duration
-		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"))
-		}
 		errMsg := strings.TrimSpace(string(respBody))
 		if mrResp.Error != "" {
 			errMsg = mrResp.Error
 		}
+		errLower := strings.ToLower(errMsg)
+		isTempLimit := resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode == http.StatusUnprocessableEntity &&
+				(strings.Contains(errLower, "temporary sending limit") ||
+					strings.Contains(errLower, "try again later") ||
+					strings.Contains(errLower, "rate limit") ||
+					strings.Contains(errLower, "quota")))
+
+		statusCode := resp.StatusCode
+		retryable := isTempLimit || resp.StatusCode >= 500
+		var retryAfter time.Duration
+		if isTempLimit {
+			statusCode = http.StatusTooManyRequests
+			retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+		}
 		return domain.SendResult{}, &domain.DeliveryError{
 			Provider:   s.Name(),
-			StatusCode: resp.StatusCode,
+			StatusCode: statusCode,
 			Retryable:  retryable,
 			RetryAfter: retryAfter,
 			Err:        fmt.Errorf("mailrelay api error: %s", errMsg),
