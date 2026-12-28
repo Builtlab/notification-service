@@ -125,6 +125,30 @@ type NotificationSummary struct {
 	UpdatedAt         time.Time      `json:"updated_at"`
 }
 
+// BatchFilter filters batch/campaign summary queries.
+type BatchFilter struct {
+	AppID    string
+	Template string
+	Limit    int
+	Offset   int
+}
+
+// BatchSummary aggregates delivery counts for all notifications sharing a trace_id.
+type BatchSummary struct {
+	TraceID   string         `json:"trace_id"`
+	AppID     string         `json:"app_id,omitempty"`
+	Template  string         `json:"template,omitempty"`
+	Subject   string         `json:"subject,omitempty"`
+	Channel   domain.Channel `json:"channel"`
+	Total     int64          `json:"total"`
+	Sent      int64          `json:"sent"`
+	Failed    int64          `json:"failed"`
+	Queued    int64          `json:"queued"`
+	Sending   int64          `json:"sending"`
+	CreatedAt time.Time      `json:"created_at"`
+	UpdatedAt time.Time      `json:"updated_at"`
+}
+
 // Store persists notification records, delivery attempts, and idempotency keys.
 // Implementations: PostgresStore (production) and MemoryStore (dev/tests).
 type Store interface {
@@ -135,6 +159,7 @@ type Store interface {
 	GetPayload(ctx context.Context, id string) (domain.Notification, domain.SendResult, bool, error)
 	GetByIdempotencyKey(ctx context.Context, key string) (domain.SendResult, bool, error)
 	List(ctx context.Context, filter ListFilter) ([]NotificationSummary, error)
+	ListBatches(ctx context.Context, filter BatchFilter) ([]BatchSummary, error)
 	GetMetrics(ctx context.Context, window time.Duration) (MetricsReport, error)
 	Ping(ctx context.Context) error
 }
@@ -395,6 +420,79 @@ func (s *MemoryStore) List(_ context.Context, filter ListFilter) ([]Notification
 		all = all[:limit]
 	}
 	return all, nil
+}
+
+func (s *MemoryStore) ListBatches(_ context.Context, filter BatchFilter) ([]BatchSummary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	now := time.Now().UTC()
+	byTrace := make(map[string]*BatchSummary)
+	for _, entry := range s.byID {
+		if now.After(entry.expiresAt) {
+			continue
+		}
+		rec := entry.record
+		if rec.TraceID == "" {
+			continue
+		}
+		if filter.AppID != "" && rec.AppID != filter.AppID {
+			continue
+		}
+		if filter.Template != "" && rec.Template != filter.Template {
+			continue
+		}
+		b, ok := byTrace[rec.TraceID]
+		if !ok {
+			b = &BatchSummary{
+				TraceID:   rec.TraceID,
+				AppID:     rec.AppID,
+				Template:  rec.Template,
+				Subject:   rec.Subject,
+				Channel:   rec.Result.Channel,
+				CreatedAt: rec.Result.CreatedAt,
+				UpdatedAt: rec.Result.UpdatedAt,
+			}
+			byTrace[rec.TraceID] = b
+		}
+		b.Total++
+		switch rec.Result.Status {
+		case domain.StatusSent:
+			b.Sent++
+		case domain.StatusFailed:
+			b.Failed++
+		case domain.StatusQueued:
+			b.Queued++
+		case domain.StatusSending:
+			b.Sending++
+		}
+		if rec.Result.CreatedAt.Before(b.CreatedAt) {
+			b.CreatedAt = rec.Result.CreatedAt
+		}
+		if rec.Result.UpdatedAt.After(b.UpdatedAt) {
+			b.UpdatedAt = rec.Result.UpdatedAt
+		}
+	}
+
+	out := make([]BatchSummary, 0, len(byTrace))
+	for _, b := range byTrace {
+		out = append(out, *b)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	if filter.Offset >= len(out) {
+		return []BatchSummary{}, nil
+	}
+	out = out[filter.Offset:]
+	limit := filter.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 func (s *MemoryStore) Ping(_ context.Context) error {
