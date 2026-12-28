@@ -423,10 +423,11 @@ func (s *Store) GetMetrics(ctx context.Context, window time.Duration) (service.M
 	}
 
 	report := service.MetricsReport{
-		GeneratedAt: now,
-		ByChannel:   make([]service.ChannelMetric, 0),
-		ByApp:       make([]service.AppMetric, 0),
-		Timeseries:  make([]service.TimeBucketMetric, 0),
+		GeneratedAt:     now,
+		ByChannel:       make([]service.ChannelMetric, 0),
+		ByApp:           make([]service.AppMetric, 0),
+		ByProviderDaily: make([]service.ProviderDailyMetric, 0),
+		Timeseries:      make([]service.TimeBucketMetric, 0),
 	}
 
 	// 1. Summary counts from notifications
@@ -527,6 +528,27 @@ func (s *Store) GetMetrics(ctx context.Context, window time.Duration) (service.M
 			var tb service.TimeBucketMetric
 			if err := rows.Scan(&tb.Bucket, &tb.Total, &tb.Sent, &tb.Failed); err == nil {
 				report.Timeseries = append(report.Timeseries, tb)
+			}
+		}
+	}
+
+	// 6b. Daily delivery breakdown by provider (from notification_attempts so daily quotas reflect actual delivery day)
+	if rows, err := s.pool.Query(ctx, `
+		SELECT TO_CHAR(date_trunc('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+		       COALESCE(NULLIF(provider, ''), 'unknown') AS prov,
+		       COUNT(*)::bigint,
+		       COUNT(*) FILTER (WHERE status = 'sent')::bigint,
+		       COUNT(*) FILTER (WHERE status = 'failed')::bigint
+		FROM notification_attempts
+		WHERE created_at >= $1
+		GROUP BY day, prov
+		ORDER BY day DESC, COUNT(*) FILTER (WHERE status = 'sent') DESC, prov ASC
+	`, cutoff); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var pm service.ProviderDailyMetric
+			if err := rows.Scan(&pm.Day, &pm.Provider, &pm.Total, &pm.Sent, &pm.Failed); err == nil {
+				report.ByProviderDaily = append(report.ByProviderDaily, pm)
 			}
 		}
 	}
