@@ -74,6 +74,14 @@ type TimeBucketMetric struct {
 	Failed int64     `json:"failed"`
 }
 
+type ProviderDailyMetric struct {
+	Day      string `json:"day"` // YYYY-MM-DD (UTC)
+	Provider string `json:"provider"`
+	Total    int64  `json:"total"`
+	Sent     int64  `json:"sent"`
+	Failed   int64  `json:"failed"`
+}
+
 type QueueMetrics struct {
 	Available int64 `json:"available"`
 	Scheduled int64 `json:"scheduled"`
@@ -86,13 +94,14 @@ type QueueMetrics struct {
 
 // MetricsReport is returned by GET /api/v1/admin/metrics.
 type MetricsReport struct {
-	Window      string             `json:"window"`
-	GeneratedAt time.Time          `json:"generated_at"`
-	Summary     MetricsSummary     `json:"summary"`
-	ByChannel   []ChannelMetric    `json:"by_channel"`
-	ByApp       []AppMetric        `json:"by_app"`
-	Timeseries  []TimeBucketMetric `json:"timeseries"`
-	Queue       QueueMetrics       `json:"queue"`
+	Window          string                `json:"window"`
+	GeneratedAt     time.Time             `json:"generated_at"`
+	Summary         MetricsSummary        `json:"summary"`
+	ByChannel       []ChannelMetric       `json:"by_channel"`
+	ByApp           []AppMetric           `json:"by_app"`
+	ByProviderDaily []ProviderDailyMetric `json:"by_provider_daily"`
+	Timeseries      []TimeBucketMetric    `json:"timeseries"`
+	Queue           QueueMetrics          `json:"queue"`
 }
 
 // ListFilter filters notification history queries.
@@ -228,14 +237,16 @@ func (s *MemoryStore) GetMetrics(_ context.Context, window time.Duration) (Metri
 	now := time.Now().UTC()
 	cutoff := now.Add(-window)
 	report := MetricsReport{
-		GeneratedAt: now,
-		ByChannel:   []ChannelMetric{},
-		ByApp:       []AppMetric{},
-		Timeseries:  []TimeBucketMetric{},
+		GeneratedAt:     now,
+		ByChannel:       []ChannelMetric{},
+		ByApp:           []AppMetric{},
+		ByProviderDaily: []ProviderDailyMetric{},
+		Timeseries:      []TimeBucketMetric{},
 	}
 
 	chMap := map[domain.Channel]*ChannelMetric{}
 	appMap := map[string]*AppMetric{}
+	pdMap := map[string]*ProviderDailyMetric{}
 	var latencySum int64
 	var latencyCount int64
 
@@ -287,6 +298,23 @@ func (s *MemoryStore) GetMetrics(_ context.Context, window time.Duration) (Metri
 		for _, a := range s.attempts[res.NotificationID] {
 			latencySum += a.DurationMs
 			latencyCount++
+			day := a.CreatedAt.UTC().Format("2006-01-02")
+			prov := a.Provider
+			if prov == "" {
+				prov = "unknown"
+			}
+			key := day + "|" + prov
+			pm, ok := pdMap[key]
+			if !ok {
+				pm = &ProviderDailyMetric{Day: day, Provider: prov}
+				pdMap[key] = pm
+			}
+			pm.Total++
+			if a.Status == domain.StatusSent {
+				pm.Sent++
+			} else if a.Status == domain.StatusFailed {
+				pm.Failed++
+			}
 		}
 	}
 
@@ -302,6 +330,15 @@ func (s *MemoryStore) GetMetrics(_ context.Context, window time.Duration) (Metri
 	for _, am := range appMap {
 		report.ByApp = append(report.ByApp, *am)
 	}
+	for _, pm := range pdMap {
+		report.ByProviderDaily = append(report.ByProviderDaily, *pm)
+	}
+	sort.Slice(report.ByProviderDaily, func(i, j int) bool {
+		if report.ByProviderDaily[i].Day != report.ByProviderDaily[j].Day {
+			return report.ByProviderDaily[i].Day > report.ByProviderDaily[j].Day
+		}
+		return report.ByProviderDaily[i].Sent > report.ByProviderDaily[j].Sent
+	})
 	return report, nil
 }
 
