@@ -149,3 +149,109 @@ func TestFallbackSender_CircuitBreakerSkipsQuotaExhaustedProvider(t *testing.T) 
 		t.Fatalf("secondaryCalls = %d, want 5", secondaryCalls)
 	}
 }
+
+func TestFallbackSender_DailyQuotaLocksUntilNextUTCMidnightAndSurvivesReload(t *testing.T) {
+	store := NewMemoryCooldownStore()
+	fixedNow := time.Date(2026, 12, 29, 7, 47, 0, 0, time.UTC)
+	store.nowFn = func() time.Time { return fixedNow }
+
+	primaryCalls := 0
+	secondaryCalls := 0
+	primary := &stubSender{
+		name: "resend_api",
+		fn: func(_ context.Context, _ domain.RenderedMessage) (domain.SendResult, error) {
+			primaryCalls++
+			return domain.SendResult{}, &domain.DeliveryError{
+				Provider:   "resend_api",
+				StatusCode: http.StatusTooManyRequests,
+				Retryable:  true,
+				Err:        errors.New("resend api error: [daily_quota_exceeded] You have reached your daily email sending quota."),
+			}
+		},
+	}
+	secondary := &stubSender{
+		name: "mailrelay_api",
+		fn: func(_ context.Context, msg domain.RenderedMessage) (domain.SendResult, error) {
+			secondaryCalls++
+			return domain.SendResult{
+				NotificationID: msg.NotificationID,
+				Channel:        domain.ChannelEmail,
+				Provider:       "mailrelay_api",
+				Status:         domain.StatusSent,
+			}, nil
+		},
+	}
+
+	fb1 := NewFallbackSenderWithOptions([]Sender{primary, secondary}, FallbackOptions{
+		LockDailyQuotaUntilMidnight: true,
+		CooldownStore:               store,
+	}).(*FallbackSender)
+	fb1.nowFn = func() time.Time { return fixedNow }
+
+	res, err := fb1.Send(context.Background(), domain.RenderedMessage{NotificationID: "ntf_m1"})
+	if err != nil || res.Provider != "mailrelay_api" {
+		t.Fatalf("first Send = (%+v, %v), want mailrelay_api", res, err)
+	}
+
+	cd, ok := store.GetCooldown(context.Background(), "resend_api")
+	if !ok {
+		t.Fatalf("expected resend_api cooldown persisted in store")
+	}
+	wantUntil := time.Date(2026, 12, 30, 0, 5, 0, 0, time.UTC)
+	if !cd.Until.Equal(wantUntil) {
+		t.Fatalf("cooldown until = %s, want %s", cd.Until, wantUntil)
+	}
+
+	// Simulate hot-reload / container restart 8.5 hours later (still same UTC day):
+	// a brand-new FallbackSender sharing the CooldownStore must STILL skip resend_api.
+	later := time.Date(2026, 12, 29, 16, 17, 0, 0, time.UTC)
+	store.nowFn = func() time.Time { return later }
+	fb2 := NewFallbackSenderWithOptions([]Sender{primary, secondary}, FallbackOptions{
+		LockDailyQuotaUntilMidnight: true,
+		CooldownStore:               store,
+	}).(*FallbackSender)
+	fb2.nowFn = func() time.Time { return later }
+
+	res2, err := fb2.Send(context.Background(), domain.RenderedMessage{NotificationID: "ntf_m2"})
+	if err != nil || res2.Provider != "mailrelay_api" {
+		t.Fatalf("reloaded Send = (%+v, %v), want mailrelay_api", res2, err)
+	}
+	if primaryCalls != 1 {
+		t.Fatalf("primaryCalls = %d, want 1 (reloaded sender must honor persisted midnight cooldown)", primaryCalls)
+	}
+	if secondaryCalls != 2 {
+		t.Fatalf("secondaryCalls = %d, want 2", secondaryCalls)
+	}
+}
+
+func TestFallbackSender_ExcludeProvidersMetadata(t *testing.T) {
+	primaryCalls := 0
+	primary := &stubSender{
+		name: "resend_api",
+		fn: func(_ context.Context, msg domain.RenderedMessage) (domain.SendResult, error) {
+			primaryCalls++
+			return domain.SendResult{NotificationID: msg.NotificationID, Provider: "resend_api", Status: domain.StatusSent}, nil
+		},
+	}
+	secondary := &stubSender{
+		name: "mailrelay_api",
+		fn: func(_ context.Context, msg domain.RenderedMessage) (domain.SendResult, error) {
+			return domain.SendResult{NotificationID: msg.NotificationID, Provider: "mailrelay_api", Status: domain.StatusSent}, nil
+		},
+	}
+
+	fb := NewFallbackSender([]Sender{primary, secondary}, nil)
+	res, err := fb.Send(context.Background(), domain.RenderedMessage{
+		NotificationID: "ntf_excl",
+		Metadata:       map[string]string{"exclude_providers": "resend_api"},
+	})
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if primaryCalls != 0 {
+		t.Fatalf("primaryCalls = %d, want 0 (excluded)", primaryCalls)
+	}
+	if res.Provider != "mailrelay_api" {
+		t.Fatalf("provider = %q, want mailrelay_api", res.Provider)
+	}
+}

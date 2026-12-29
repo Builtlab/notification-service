@@ -83,9 +83,10 @@ type CloudflareConfig struct {
 }
 
 type ResendConfig struct {
-	APIKey      string
-	BaseURL     string
-	HTTPTimeout time.Duration
+	APIKey        string
+	WebhookSecret string
+	BaseURL       string
+	HTTPTimeout   time.Duration
 }
 
 type MailjetConfig struct {
@@ -129,12 +130,13 @@ type BrokerConfig struct {
 }
 
 type RateLimitConfig struct {
-	Enabled               bool
-	RPS                   float64
-	Burst                 int
-	ProviderRPS           float64
-	ProviderBurst         int
-	ProviderQuotaCooldown time.Duration
+	Enabled                        bool
+	RPS                            float64
+	Burst                          int
+	ProviderRPS                    float64
+	ProviderBurst                  int
+	ProviderQuotaCooldown          time.Duration
+	ProviderDailyQuotaLockMidnight bool
 }
 
 // Load loads configuration from environment variables (optionally reading .env first if present).
@@ -180,9 +182,10 @@ func Load() (Config, error) {
 			HTTPTimeout: getDuration("CLOUDFLARE_HTTP_TIMEOUT", 10*time.Second),
 		},
 		Resend: ResendConfig{
-			APIKey:      getEnv("RESEND_API_KEY", ""),
-			BaseURL:     strings.TrimRight(getEnv("RESEND_API_BASE_URL", "https://api.resend.com"), "/"),
-			HTTPTimeout: getDuration("RESEND_HTTP_TIMEOUT", 10*time.Second),
+			APIKey:        getEnv("RESEND_API_KEY", ""),
+			WebhookSecret: getEnv("RESEND_WEBHOOK_SECRET", ""),
+			BaseURL:       strings.TrimRight(getEnv("RESEND_API_BASE_URL", "https://api.resend.com"), "/"),
+			HTTPTimeout:   getDuration("RESEND_HTTP_TIMEOUT", 10*time.Second),
 		},
 		Mailjet: MailjetConfig{
 			APIKey:      getEnv("MAILJET_API_KEY", ""),
@@ -220,12 +223,13 @@ func Load() (Config, error) {
 			RateLimitDeferNextDayHourUT: getInt("RATE_LIMIT_DEFER_NEXT_DAY_HOUR_UTC", 1),
 		},
 		RateLimit: RateLimitConfig{
-			Enabled:               getBool("RATE_LIMIT_ENABLED", true),
-			RPS:                   getFloat("RATE_LIMIT_RPS", 50),
-			Burst:                 getInt("RATE_LIMIT_BURST", 100),
-			ProviderRPS:           getFloat("PROVIDER_RATE_LIMIT_RPS", 8),
-			ProviderBurst:         getInt("PROVIDER_RATE_LIMIT_BURST", 2),
-			ProviderQuotaCooldown: getDuration("PROVIDER_QUOTA_COOLDOWN", 30*time.Minute),
+			Enabled:                        getBool("RATE_LIMIT_ENABLED", true),
+			RPS:                            getFloat("RATE_LIMIT_RPS", 50),
+			Burst:                          getInt("RATE_LIMIT_BURST", 100),
+			ProviderRPS:                    getFloat("PROVIDER_RATE_LIMIT_RPS", 8),
+			ProviderBurst:                  getInt("PROVIDER_RATE_LIMIT_BURST", 2),
+			ProviderQuotaCooldown:          getDuration("PROVIDER_QUOTA_COOLDOWN", 30*time.Minute),
+			ProviderDailyQuotaLockMidnight: getBool("PROVIDER_DAILY_QUOTA_LOCK_MIDNIGHT", true),
 		},
 	}
 

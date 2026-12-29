@@ -171,11 +171,13 @@ func (s *Store) Save(ctx context.Context, rec service.NotificationRecord) error 
 		ON CONFLICT (id) DO UPDATE SET
 			trace_id = CASE WHEN EXCLUDED.trace_id <> '' THEN EXCLUDED.trace_id ELSE notifications.trace_id END,
 			status = EXCLUDED.status,
+			delivery_event = CASE WHEN EXCLUDED.status IN ('queued', 'sending', 'sent') THEN '' ELSE notifications.delivery_event END,
 			provider = CASE WHEN EXCLUDED.provider <> '' THEN EXCLUDED.provider ELSE notifications.provider END,
 			provider_message_id = CASE WHEN EXCLUDED.provider_message_id <> '' THEN EXCLUDED.provider_message_id ELSE notifications.provider_message_id END,
 			attempts = GREATEST(notifications.attempts, EXCLUDED.attempts),
 			error = EXCLUDED.error,
 			subject = CASE WHEN EXCLUDED.subject <> '' THEN EXCLUDED.subject ELSE notifications.subject END,
+			metadata_json = CASE WHEN EXCLUDED.metadata_json <> '{}'::jsonb THEN EXCLUDED.metadata_json ELSE notifications.metadata_json END,
 			payload_json = COALESCE(EXCLUDED.payload_json, notifications.payload_json),
 			updated_at = EXCLUDED.updated_at
 	`
@@ -351,11 +353,46 @@ func (s *Store) ListAttempts(ctx context.Context, notificationID string) ([]serv
 func (s *Store) GetPayload(ctx context.Context, id string) (domain.Notification, domain.SendResult, bool, error) {
 	const q = `
 		SELECT id, trace_id, app_id, channel, recipient_json, template, subject,
-		       status, provider, provider_message_id, attempts, error,
+		       status, delivery_event, delivered_at, provider, provider_message_id, attempts, error,
 		       metadata_json, payload_json, created_at, updated_at
 		FROM notifications
 		WHERE id = $1
 	`
+	return s.scanNotificationPayload(ctx, q, id)
+}
+
+// GetByProviderMessageID finds a notification by the upstream provider's message ID (e.g. Resend email_id).
+func (s *Store) GetByProviderMessageID(ctx context.Context, provider, messageID string) (domain.Notification, domain.SendResult, bool, error) {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return domain.Notification{}, domain.SendResult{}, false, nil
+	}
+	provider = strings.TrimSpace(provider)
+	if provider != "" {
+		const q = `
+			SELECT id, trace_id, app_id, channel, recipient_json, template, subject,
+			       status, delivery_event, delivered_at, provider, provider_message_id, attempts, error,
+			       metadata_json, payload_json, created_at, updated_at
+			FROM notifications
+			WHERE provider_message_id = $1 AND provider = $2
+			ORDER BY updated_at DESC
+			LIMIT 1
+		`
+		return s.scanNotificationPayload(ctx, q, messageID, provider)
+	}
+	const q = `
+		SELECT id, trace_id, app_id, channel, recipient_json, template, subject,
+		       status, delivery_event, delivered_at, provider, provider_message_id, attempts, error,
+		       metadata_json, payload_json, created_at, updated_at
+		FROM notifications
+		WHERE provider_message_id = $1
+		ORDER BY updated_at DESC
+		LIMIT 1
+	`
+	return s.scanNotificationPayload(ctx, q, messageID)
+}
+
+func (s *Store) scanNotificationPayload(ctx context.Context, query string, args ...any) (domain.Notification, domain.SendResult, bool, error) {
 	var (
 		res           domain.SendResult
 		traceID       string
@@ -368,9 +405,9 @@ func (s *Store) GetPayload(ctx context.Context, id string) (domain.Notification,
 		metaJSON      []byte
 		payloadJSON   []byte
 	)
-	err := s.pool.QueryRow(ctx, q, id).Scan(
+	err := s.pool.QueryRow(ctx, query, args...).Scan(
 		&res.NotificationID, &traceID, &appID, &ch, &recipientJSON, &tmpl, &subject,
-		&status, &res.Provider, &res.ProviderMessageID, &res.Attempts, &res.Error,
+		&status, &res.DeliveryEvent, &res.DeliveredAt, &res.Provider, &res.ProviderMessageID, &res.Attempts, &res.Error,
 		&metaJSON, &payloadJSON, &res.CreatedAt, &res.UpdatedAt,
 	)
 	if err != nil {
@@ -413,6 +450,21 @@ func (s *Store) GetPayload(ctx context.Context, id string) (domain.Notification,
 	return n, res, true, nil
 }
 
+// ApplyDeliveryEvent updates a notification's real delivery status from an async provider webhook.
+func (s *Store) ApplyDeliveryEvent(ctx context.Context, notificationID string, status domain.Status, deliveryEvent, errMsg string, deliveredAt *time.Time) error {
+	const q = `
+		UPDATE notifications
+		SET status = CASE WHEN $2 <> '' THEN $2 ELSE status END,
+		    delivery_event = CASE WHEN $3 <> '' THEN $3 ELSE delivery_event END,
+		    error = CASE WHEN $4 <> '' OR $2 IN ('delivered', 'sent') THEN $4 ELSE error END,
+		    delivered_at = COALESCE($5, delivered_at),
+		    updated_at = NOW()
+		WHERE id = $1
+	`
+	_, err := s.pool.Exec(ctx, q, notificationID, string(status), deliveryEvent, errMsg, deliveredAt)
+	return err
+}
+
 // GetMetrics aggregates dashboard KPIs, breakdowns, timeseries, and River queue stats for the given window.
 func (s *Store) GetMetrics(ctx context.Context, window time.Duration) (service.MetricsReport, error) {
 	now := time.Now().UTC()
@@ -434,8 +486,8 @@ func (s *Store) GetMetrics(ctx context.Context, window time.Duration) (service.M
 	if err := s.pool.QueryRow(ctx, `
 		SELECT
 			COUNT(*)::bigint,
-			COUNT(*) FILTER (WHERE status = 'sent')::bigint,
-			COUNT(*) FILTER (WHERE status = 'failed')::bigint,
+			COUNT(*) FILTER (WHERE status IN ('sent', 'delivered'))::bigint,
+			COUNT(*) FILTER (WHERE status IN ('failed', 'bounced'))::bigint,
 			COUNT(*) FILTER (WHERE status = 'queued')::bigint,
 			COUNT(*) FILTER (WHERE status = 'sending')::bigint
 		FROM notifications
@@ -473,8 +525,8 @@ func (s *Store) GetMetrics(ctx context.Context, window time.Duration) (service.M
 	if rows, err := s.pool.Query(ctx, `
 		SELECT channel,
 		       COUNT(*)::bigint,
-		       COUNT(*) FILTER (WHERE status = 'sent')::bigint,
-		       COUNT(*) FILTER (WHERE status = 'failed')::bigint
+		       COUNT(*) FILTER (WHERE status IN ('sent', 'delivered'))::bigint,
+		       COUNT(*) FILTER (WHERE status IN ('failed', 'bounced'))::bigint
 		FROM notifications
 		WHERE created_at >= $1
 		GROUP BY channel
@@ -495,8 +547,8 @@ func (s *Store) GetMetrics(ctx context.Context, window time.Duration) (service.M
 	if rows, err := s.pool.Query(ctx, `
 		SELECT COALESCE(NULLIF(app_id, ''), 'unknown') AS app,
 		       COUNT(*)::bigint,
-		       COUNT(*) FILTER (WHERE status = 'sent')::bigint,
-		       COUNT(*) FILTER (WHERE status = 'failed')::bigint
+		       COUNT(*) FILTER (WHERE status IN ('sent', 'delivered'))::bigint,
+		       COUNT(*) FILTER (WHERE status IN ('failed', 'bounced'))::bigint
 		FROM notifications
 		WHERE created_at >= $1
 		GROUP BY app
@@ -516,8 +568,8 @@ func (s *Store) GetMetrics(ctx context.Context, window time.Duration) (service.M
 	if rows, err := s.pool.Query(ctx, `
 		SELECT date_trunc($1, created_at) AS bucket,
 		       COUNT(*)::bigint,
-		       COUNT(*) FILTER (WHERE status = 'sent')::bigint,
-		       COUNT(*) FILTER (WHERE status = 'failed')::bigint
+		       COUNT(*) FILTER (WHERE status IN ('sent', 'delivered'))::bigint,
+		       COUNT(*) FILTER (WHERE status IN ('failed', 'bounced'))::bigint
 		FROM notifications
 		WHERE created_at >= $2
 		GROUP BY bucket
@@ -590,7 +642,7 @@ func (s *Store) GetMetrics(ctx context.Context, window time.Duration) (service.M
 // GetByID retrieves a notification's latest status by ID.
 func (s *Store) GetByID(ctx context.Context, id string) (domain.SendResult, bool, error) {
 	const q = `
-		SELECT id, channel, provider, provider_message_id, status, attempts, error, created_at, updated_at
+		SELECT id, channel, provider, provider_message_id, status, delivery_event, delivered_at, attempts, error, created_at, updated_at
 		FROM notifications
 		WHERE id = $1
 	`
@@ -603,7 +655,7 @@ func (s *Store) GetByIdempotencyKey(ctx context.Context, key string) (domain.Sen
 		return domain.SendResult{}, false, nil
 	}
 	const q = `
-		SELECT id, channel, provider, provider_message_id, status, attempts, error, created_at, updated_at
+		SELECT id, channel, provider, provider_message_id, status, delivery_event, delivered_at, attempts, error, created_at, updated_at
 		FROM notifications
 		WHERE idempotency_key = $1
 	`
@@ -619,6 +671,8 @@ func (s *Store) scanSendResult(ctx context.Context, query string, arg any) (doma
 		&res.Provider,
 		&res.ProviderMessageID,
 		&status,
+		&res.DeliveryEvent,
+		&res.DeliveredAt,
 		&res.Attempts,
 		&res.Error,
 		&res.CreatedAt,
@@ -678,7 +732,7 @@ func (s *Store) List(ctx context.Context, filter service.ListFilter) ([]service.
 
 	q := `
 		SELECT id, trace_id, app_id, channel, recipient_email, recipient_phone, template, subject,
-		       status, provider, provider_message_id, attempts, error, created_at, updated_at
+		       status, delivery_event, delivered_at, provider, provider_message_id, attempts, error, created_at, updated_at
 		FROM notifications
 	`
 	if len(conds) > 0 {
@@ -707,6 +761,8 @@ func (s *Store) List(ctx context.Context, filter service.ListFilter) ([]service.
 			&item.Template,
 			&item.Subject,
 			&status,
+			&item.DeliveryEvent,
+			&item.DeliveredAt,
 			&item.Provider,
 			&item.ProviderMessageID,
 			&item.Attempts,
@@ -758,8 +814,8 @@ func (s *Store) ListBatches(ctx context.Context, filter service.BatchFilter) ([]
 			COALESCE(MAX(subject), '') AS subject,
 			COALESCE(MAX(channel), 'email') AS channel,
 			COUNT(*)::bigint AS total,
-			COUNT(*) FILTER (WHERE status = 'sent')::bigint AS sent,
-			COUNT(*) FILTER (WHERE status = 'failed')::bigint AS failed,
+			COUNT(*) FILTER (WHERE status IN ('sent', 'delivered'))::bigint AS sent,
+			COUNT(*) FILTER (WHERE status IN ('failed', 'bounced'))::bigint AS failed,
 			COUNT(*) FILTER (WHERE status = 'queued')::bigint AS queued,
 			COUNT(*) FILTER (WHERE status = 'sending')::bigint AS sending,
 			MIN(created_at) AS created_at,

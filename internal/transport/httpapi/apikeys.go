@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/QuDaMyker/notification-service/internal/apikey"
+	"github.com/QuDaMyker/notification-service/internal/channel"
 	"github.com/QuDaMyker/notification-service/internal/configstore"
 	"github.com/QuDaMyker/notification-service/internal/ratelimit"
 )
@@ -14,11 +15,13 @@ import (
 type ServerOption func(*serverOptions)
 
 type serverOptions struct {
-	keyManager   *apikey.Manager
-	adminKeys    []string
-	rateLimiter  ratelimit.QuotaLimiter
-	configStore  configstore.Store
-	configReload ConfigReloadFunc
+	keyManager          *apikey.Manager
+	adminKeys           []string
+	rateLimiter         ratelimit.QuotaLimiter
+	configStore         configstore.Store
+	configReload        ConfigReloadFunc
+	resendWebhookSecret string
+	cooldownStore       channel.CooldownStore
 }
 
 // WithAPIKeyManager enables per-service API key management and verification.

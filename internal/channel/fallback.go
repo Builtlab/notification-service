@@ -18,7 +18,20 @@ const (
 	defaultAuthCooldown       = 15 * time.Minute
 	defaultServerErrCooldown  = 5 * time.Minute
 	defaultServerErrThreshold = 5
+	storeNegativeCacheTTL     = 15 * time.Second
 )
+
+// FallbackOptions configures FallbackSender circuit-breaker behavior.
+type FallbackOptions struct {
+	// QuotaCooldown is used when LockDailyQuotaUntilMidnight is false.
+	QuotaCooldown time.Duration
+	// LockDailyQuotaUntilMidnight locks providers that hit daily_quota_exceeded until
+	// 00:05 UTC the next day instead of a short fixed duration.
+	LockDailyQuotaUntilMidnight bool
+	// CooldownStore optionally persists cooldowns (e.g. Redis) across reloads & restarts.
+	CooldownStore CooldownStore
+	Logger        *slog.Logger
+}
 
 // FallbackSender tries multiple channel.Sender providers in priority order,
 // with a built-in per-provider circuit breaker / cooldown so providers that have
@@ -30,11 +43,14 @@ type FallbackSender struct {
 	name    string
 	log     *slog.Logger
 
-	mu             sync.RWMutex
-	cooldownUntil  map[string]time.Time
-	consecutive5xx map[string]int
-	quotaCooldown  time.Duration
-	nowFn          func() time.Time
+	mu                  sync.RWMutex
+	cooldownUntil       map[string]time.Time
+	storeCheckedAt      map[string]time.Time
+	consecutive5xx      map[string]int
+	quotaCooldown       time.Duration
+	lockUntilMidnight   bool
+	cooldownStore       CooldownStore
+	nowFn               func() time.Time
 }
 
 // NewFallbackSender composes an ordered failover chain of senders for the same channel.
@@ -45,6 +61,14 @@ func NewFallbackSender(senders []Sender, log *slog.Logger) Sender {
 
 // NewFallbackSenderWithCooldown configures a custom daily-quota cooldown duration.
 func NewFallbackSenderWithCooldown(senders []Sender, quotaCooldown time.Duration, log *slog.Logger) Sender {
+	return NewFallbackSenderWithOptions(senders, FallbackOptions{
+		QuotaCooldown: quotaCooldown,
+		Logger:        log,
+	})
+}
+
+// NewFallbackSenderWithOptions composes an ordered failover chain with persistent circuit-breaker support.
+func NewFallbackSenderWithOptions(senders []Sender, opts FallbackOptions) Sender {
 	filtered := make([]Sender, 0, len(senders))
 	for _, s := range senders {
 		if s != nil {
@@ -57,9 +81,11 @@ func NewFallbackSenderWithCooldown(senders []Sender, quotaCooldown time.Duration
 	if len(filtered) == 1 {
 		return filtered[0]
 	}
+	quotaCooldown := opts.QuotaCooldown
 	if quotaCooldown <= 0 {
 		quotaCooldown = defaultQuotaCooldown
 	}
+	log := opts.Logger
 	if log == nil {
 		log = slog.Default()
 	}
@@ -68,14 +94,17 @@ func NewFallbackSenderWithCooldown(senders []Sender, quotaCooldown time.Duration
 		names[i] = s.Name()
 	}
 	return &FallbackSender{
-		channel:        filtered[0].Channel(),
-		senders:        filtered,
-		name:           fmt.Sprintf("fallback(%s)", strings.Join(names, ",")),
-		log:            log,
-		cooldownUntil:  make(map[string]time.Time),
-		consecutive5xx: make(map[string]int),
-		quotaCooldown:  quotaCooldown,
-		nowFn:          time.Now,
+		channel:           filtered[0].Channel(),
+		senders:           filtered,
+		name:              fmt.Sprintf("fallback(%s)", strings.Join(names, ",")),
+		log:               log,
+		cooldownUntil:     make(map[string]time.Time),
+		storeCheckedAt:    make(map[string]time.Time),
+		consecutive5xx:    make(map[string]int),
+		quotaCooldown:     quotaCooldown,
+		lockUntilMidnight: opts.LockDailyQuotaUntilMidnight,
+		cooldownStore:     opts.CooldownStore,
+		nowFn:             time.Now,
 	}
 }
 
@@ -89,32 +118,55 @@ func (f *FallbackSender) now() time.Time {
 	return time.Now()
 }
 
-func (f *FallbackSender) isInCooldown(provider string) (time.Time, bool) {
+func (f *FallbackSender) isInCooldown(ctx context.Context, provider string) (time.Time, bool) {
+	now := f.now()
 	f.mu.RLock()
 	until, ok := f.cooldownUntil[provider]
+	checkedAt := f.storeCheckedAt[provider]
 	f.mu.RUnlock()
-	if !ok {
-		return time.Time{}, false
-	}
-	if f.now().Before(until) {
+
+	if ok && now.Before(until) {
 		return until, true
+	}
+
+	if f.cooldownStore != nil && (checkedAt.IsZero() || now.Sub(checkedAt) >= storeNegativeCacheTTL) {
+		if cd, active := f.cooldownStore.GetCooldown(ctx, provider); active && now.Before(cd.Until) {
+			f.mu.Lock()
+			f.cooldownUntil[provider] = cd.Until
+			f.storeCheckedAt[provider] = now
+			f.mu.Unlock()
+			return cd.Until, true
+		}
+		f.mu.Lock()
+		delete(f.cooldownUntil, provider)
+		f.storeCheckedAt[provider] = now
+		f.mu.Unlock()
 	}
 	return time.Time{}, false
 }
 
-func (f *FallbackSender) recordSuccess(provider string) {
+func (f *FallbackSender) recordSuccess(ctx context.Context, provider string) {
 	f.mu.Lock()
+	_, hadLocal := f.cooldownUntil[provider]
 	delete(f.cooldownUntil, provider)
 	delete(f.consecutive5xx, provider)
+	f.storeCheckedAt[provider] = f.now()
 	f.mu.Unlock()
+	if hadLocal && f.cooldownStore != nil {
+		_ = f.cooldownStore.ClearCooldown(ctx, provider)
+	}
 }
 
-func (f *FallbackSender) recordFailure(provider string, err error) {
+func (f *FallbackSender) recordFailure(ctx context.Context, provider string, err error) {
 	if err == nil {
 		return
 	}
-	var cooldown time.Duration
-	var reason string
+	now := f.now()
+	var (
+		until    time.Time
+		cooldown time.Duration
+		reason   string
+	)
 
 	var de *domain.DeliveryError
 	hasDE := errors.As(err, &de)
@@ -122,22 +174,35 @@ func (f *FallbackSender) recordFailure(provider string, err error) {
 
 	switch {
 	case hasDE && de.StatusCode == http.StatusTooManyRequests && isQuotaExceededMessage(errLower):
-		cooldown = f.quotaCooldown
+		if f.lockUntilMidnight {
+			until = NextUTCMidnight(now)
+			cooldown = until.Sub(now)
+		} else {
+			cooldown = f.quotaCooldown
+			until = now.Add(cooldown)
+		}
 		reason = "daily_quota_exceeded"
 	case hasDE && (de.StatusCode == 535 || de.StatusCode == http.StatusUnauthorized || de.StatusCode == http.StatusForbidden):
 		cooldown = defaultAuthCooldown
+		until = now.Add(cooldown)
 		reason = fmt.Sprintf("auth_or_restricted_%d", de.StatusCode)
 	case hasDE && de.StatusCode >= 500:
 		f.mu.Lock()
 		f.consecutive5xx[provider]++
 		cnt := f.consecutive5xx[provider]
 		if cnt >= defaultServerErrThreshold {
-			f.cooldownUntil[provider] = f.now().Add(defaultServerErrCooldown)
+			until = now.Add(defaultServerErrCooldown)
+			f.cooldownUntil[provider] = until
+			f.storeCheckedAt[provider] = now
 			f.consecutive5xx[provider] = 0
 			f.mu.Unlock()
+			if f.cooldownStore != nil {
+				_ = f.cooldownStore.SetCooldown(ctx, provider, until, "consecutive_5xx")
+			}
 			f.log.Warn("provider circuit opened after consecutive 5xx errors",
 				"provider", provider,
 				"cooldown", defaultServerErrCooldown.String(),
+				"until", until.UTC().Format(time.RFC3339),
 				"error", err,
 			)
 			return
@@ -148,16 +213,36 @@ func (f *FallbackSender) recordFailure(provider string, err error) {
 		return
 	}
 
-	until := f.now().Add(cooldown)
 	f.mu.Lock()
 	f.cooldownUntil[provider] = until
+	f.storeCheckedAt[provider] = now
 	f.mu.Unlock()
+	if f.cooldownStore != nil {
+		_ = f.cooldownStore.SetCooldown(ctx, provider, until, reason)
+	}
 	f.log.Warn("provider placed in circuit-breaker cooldown",
 		"provider", provider,
 		"reason", reason,
-		"cooldown", cooldown.String(),
+		"cooldown", cooldown.Round(time.Second).String(),
 		"until", until.UTC().Format(time.RFC3339),
 	)
+}
+
+func isProviderExcluded(metadata map[string]string, provider string) bool {
+	if len(metadata) == 0 {
+		return false
+	}
+	raw := strings.TrimSpace(metadata["exclude_providers"])
+	if raw == "" {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(provider))
+	for _, part := range strings.Split(raw, ",") {
+		if strings.ToLower(strings.TrimSpace(part)) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func isQuotaExceededMessage(lower string) bool {
@@ -189,7 +274,12 @@ func (f *FallbackSender) Send(ctx context.Context, msg domain.RenderedMessage) (
 			}
 		}
 
-		if until, cooled := f.isInCooldown(sender.Name()); cooled {
+		if isProviderExcluded(msg.Metadata, sender.Name()) {
+			allErrors = append(allErrors, fmt.Sprintf("%s: excluded by metadata", sender.Name()))
+			continue
+		}
+
+		if until, cooled := f.isInCooldown(ctx, sender.Name()); cooled {
 			allErrors = append(allErrors, fmt.Sprintf("%s: circuit open until %s", sender.Name(), until.UTC().Format(time.RFC3339)))
 			continue
 		}
@@ -197,14 +287,14 @@ func (f *FallbackSender) Send(ctx context.Context, msg domain.RenderedMessage) (
 		attempted++
 		res, err := sender.Send(ctx, msg)
 		if err == nil {
-			f.recordSuccess(sender.Name())
+			f.recordSuccess(ctx, sender.Name())
 			if res.Provider == "" {
 				res.Provider = sender.Name()
 			}
 			return res, nil
 		}
 
-		f.recordFailure(sender.Name(), err)
+		f.recordFailure(ctx, sender.Name(), err)
 		lastErr = err
 		allErrors = append(allErrors, fmt.Sprintf("%s: %v", sender.Name(), err))
 		if domain.IsRetryable(err) {
@@ -286,7 +376,7 @@ func (f *FallbackSender) SendBatch(ctx context.Context, msgs []domain.RenderedMe
 	// Pick the first non-cooled-down sender that supports native batching.
 	var batchPrimary BatchSender
 	for _, s := range f.senders {
-		if _, cooled := f.isInCooldown(s.Name()); cooled {
+		if _, cooled := f.isInCooldown(ctx, s.Name()); cooled {
 			continue
 		}
 		if bs, ok := s.(BatchSender); ok && bs.MaxBatchSize() > 1 {
@@ -315,7 +405,7 @@ func (f *FallbackSender) SendBatch(ctx context.Context, msgs []domain.RenderedMe
 		for i := range subErr {
 			if subErr[i] == nil {
 				allFailed = false
-				f.recordSuccess(batchPrimary.Name())
+				f.recordSuccess(ctx, batchPrimary.Name())
 				results[start+i] = subRes[i]
 				if results[start+i].Provider == "" {
 					results[start+i].Provider = batchPrimary.Name()
@@ -323,7 +413,7 @@ func (f *FallbackSender) SendBatch(ctx context.Context, msgs []domain.RenderedMe
 			}
 		}
 		if allFailed && len(subErr) > 0 && subErr[0] != nil {
-			f.recordFailure(batchPrimary.Name(), subErr[0])
+			f.recordFailure(ctx, batchPrimary.Name(), subErr[0])
 		}
 		// Fail over any individual failed items through the full fallback chain.
 		for i := range subErr {
