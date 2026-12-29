@@ -71,6 +71,50 @@ type mailrelaySendResponse struct {
 	Error  string `json:"error"`
 }
 
+// mailrelayReservedHeaders lists header names (lowercase) that Mailrelay REST API v1
+// rejects with HTTP 422 ("header is reserved and can't be set").
+var mailrelayReservedHeaders = map[string]struct{}{
+	"authentication-results": {},
+	"bcc":                    {},
+	"cc":                     {},
+	"dkim-signature":         {},
+	"date":                   {},
+	"delivered-to":           {},
+	"domainkey-status":       {},
+	"from":                   {},
+	"list-id":                {},
+	"list-unsubscribe":       {},
+	"list-unsubscribe-post":  {},
+	"received":               {},
+	"received-spf":           {},
+	"return-path":            {},
+	"sender":                 {},
+	"subject":                {},
+	"to":                     {},
+	"user-agent":             {},
+}
+
+func sanitizeMailrelayHeaders(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	filtered := make(map[string]string, len(headers))
+	for k, v := range headers {
+		trimmedKey := strings.TrimSpace(k)
+		if trimmedKey == "" {
+			continue
+		}
+		if _, reserved := mailrelayReservedHeaders[strings.ToLower(trimmedKey)]; reserved {
+			continue
+		}
+		filtered[trimmedKey] = v
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
+}
+
 // Send dispatches an email through the Mailrelay REST API.
 func (s *MailrelaySender) Send(ctx context.Context, msg domain.RenderedMessage) (domain.SendResult, error) {
 	if s.cfg.BaseURL == "" {
@@ -93,7 +137,7 @@ func (s *MailrelaySender) Send(ctx context.Context, msg domain.RenderedMessage) 
 		Subject:  msg.Subject,
 		HTMLPart: msg.BodyHTML,
 		TextPart: msg.BodyText,
-		Headers:  msg.Headers,
+		Headers:  sanitizeMailrelayHeaders(msg.Headers),
 	}
 
 	body, err := json.Marshal(payload)

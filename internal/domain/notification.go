@@ -30,10 +30,12 @@ func (c Channel) IsValid() bool {
 type Status string
 
 const (
-	StatusQueued  Status = "queued"
-	StatusSending Status = "sending"
-	StatusSent    Status = "sent"
-	StatusFailed  Status = "failed"
+	StatusQueued    Status = "queued"
+	StatusSending   Status = "sending"
+	StatusSent      Status = "sent"
+	StatusDelivered Status = "delivered"
+	StatusBounced   Status = "bounced"
+	StatusFailed    Status = "failed"
 )
 
 // Recipient holds channel-specific addressing fields.
@@ -87,16 +89,18 @@ type RenderedMessage struct {
 
 // SendResult captures the outcome of a notification dispatch.
 type SendResult struct {
-	NotificationID    string    `json:"notification_id"`
-	Channel           Channel   `json:"channel"`
-	Provider          string    `json:"provider,omitempty"`
-	ProviderMessageID string    `json:"provider_message_id,omitempty"`
-	Status            Status    `json:"status"`
-	Attempts          int       `json:"attempts"`
-	Error             string    `json:"error,omitempty"`
-	IdempotentReplay  bool      `json:"idempotent_replay,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	NotificationID    string     `json:"notification_id"`
+	Channel           Channel    `json:"channel"`
+	Provider          string     `json:"provider,omitempty"`
+	ProviderMessageID string     `json:"provider_message_id,omitempty"`
+	Status            Status     `json:"status"`
+	DeliveryEvent     string     `json:"delivery_event,omitempty"`
+	DeliveredAt       *time.Time `json:"delivered_at,omitempty"`
+	Attempts          int        `json:"attempts"`
+	Error             string     `json:"error,omitempty"`
+	IdempotentReplay  bool       `json:"idempotent_replay,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // Validate checks channel, recipient, and content invariants.

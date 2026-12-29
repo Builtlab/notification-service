@@ -79,7 +79,14 @@ func run() error {
 		}
 	}
 
-	emailSender, err := buildEmailSenderChain(cfg, providerLimiter, log)
+	var cooldownStore channel.CooldownStore
+	if redisClient != nil {
+		cooldownStore = channel.NewRedisCooldownStore(redisClient, "ntf:cb:provider:", log)
+	} else {
+		cooldownStore = channel.NewMemoryCooldownStore()
+	}
+
+	emailSender, err := buildEmailSenderChain(cfg, providerLimiter, cooldownStore, log)
 	if err != nil {
 		return err
 	}
@@ -120,7 +127,7 @@ func run() error {
 
 	dynamicEmail := channel.NewDynamicSender(domain.ChannelEmail, emailSender, cfg.Email.EffectiveProviders())
 	reloadEmailProviders := func(rctx context.Context) ([]string, error) {
-		next, names, err := buildEmailSenderFromStore(rctx, cfgStore, cfg, providerLimiter, log)
+		next, names, err := buildEmailSenderFromStore(rctx, cfgStore, cfg, providerLimiter, cooldownStore, log)
 		if err != nil {
 			return dynamicEmail.ActiveProviders(), err
 		}
@@ -130,7 +137,7 @@ func run() error {
 			return names, nil
 		}
 		// Fallback to env-configured chain when no enabled DB providers exist
-		envSender, envErr := buildEmailSenderChain(cfg, providerLimiter, log)
+		envSender, envErr := buildEmailSenderChain(cfg, providerLimiter, cooldownStore, log)
 		if envErr == nil && envSender != nil {
 			envNames := cfg.Email.EffectiveProviders()
 			dynamicEmail.Swap(envSender, envNames)
@@ -213,6 +220,8 @@ func run() error {
 	serverOpts := []httpapi.ServerOption{
 		httpapi.WithAPIKeyManager(keyManager, cfg.Auth.AdminAPIKeys),
 		httpapi.WithConfigStore(cfgStore, reloadRuntimeConfigs),
+		httpapi.WithResendWebhookSecret(cfg.Resend.WebhookSecret),
+		httpapi.WithCooldownStore(cooldownStore),
 	}
 	if cfg.RateLimit.Enabled && cfg.RateLimit.RPS > 0 {
 		var lim ratelimit.QuotaLimiter
@@ -277,7 +286,7 @@ func run() error {
 	return nil
 }
 
-func buildEmailSenderChain(cfg config.Config, limiter ratelimit.QuotaLimiter, log *slog.Logger) (channel.Sender, error) {
+func buildEmailSenderChain(cfg config.Config, limiter ratelimit.QuotaLimiter, cooldownStore channel.CooldownStore, log *slog.Logger) (channel.Sender, error) {
 	providers := cfg.Email.EffectiveProviders()
 	senders := make([]channel.Sender, 0, len(providers))
 	for _, name := range providers {
@@ -290,7 +299,12 @@ func buildEmailSenderChain(cfg config.Config, limiter ratelimit.QuotaLimiter, lo
 		}
 		senders = append(senders, s)
 	}
-	return channel.NewFallbackSenderWithCooldown(senders, cfg.RateLimit.ProviderQuotaCooldown, log), nil
+	return channel.NewFallbackSenderWithOptions(senders, channel.FallbackOptions{
+		QuotaCooldown:               cfg.RateLimit.ProviderQuotaCooldown,
+		LockDailyQuotaUntilMidnight: cfg.RateLimit.ProviderDailyQuotaLockMidnight,
+		CooldownStore:               cooldownStore,
+		Logger:                      log,
+	}), nil
 }
 
 func buildSingleEmailSender(name string, cfg config.Config, log *slog.Logger) (channel.Sender, error) {
@@ -352,6 +366,7 @@ func buildEmailSenderFromStore(
 	store configstore.Store,
 	baseCfg config.Config,
 	limiter ratelimit.QuotaLimiter,
+	cooldownStore channel.CooldownStore,
 	log *slog.Logger,
 ) (channel.Sender, []string, error) {
 	items, err := store.ListItems(ctx, configstore.CategoryEmailProviders)
@@ -384,7 +399,12 @@ func buildEmailSenderFromStore(
 	if len(senders) == 0 {
 		return nil, nil, nil
 	}
-	return channel.NewFallbackSenderWithCooldown(senders, baseCfg.RateLimit.ProviderQuotaCooldown, log), names, nil
+	return channel.NewFallbackSenderWithOptions(senders, channel.FallbackOptions{
+		QuotaCooldown:               baseCfg.RateLimit.ProviderQuotaCooldown,
+		LockDailyQuotaUntilMidnight: baseCfg.RateLimit.ProviderDailyQuotaLockMidnight,
+		CooldownStore:               cooldownStore,
+		Logger:                      log,
+	}), names, nil
 }
 
 func applyProviderOverrides(cfg config.Config, provider string, v map[string]any) config.Config {

@@ -92,6 +92,7 @@ func (s *Server) handleListConfigurations(w http.ResponseWriter, r *http.Request
 		"count":                  len(masked),
 		"configurations":         masked,
 		"active_email_providers": activeProviders,
+		"provider_cooldowns":     s.listProviderCooldowns(r.Context()),
 	})
 }
 

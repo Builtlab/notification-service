@@ -88,3 +88,54 @@ func TestMailrelaySender_429RetryAfter(t *testing.T) {
 		t.Fatalf("RateLimitRetryAfter() = (%v, %v), want (6s, true); err=%v", d, ok, err)
 	}
 }
+
+func TestMailrelaySender_StripsReservedHeaders(t *testing.T) {
+	var gotReq mailrelaySendRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":{"message_id":"mr_msg_hdr"}}`))
+	}))
+	defer srv.Close()
+
+	sender := NewMailrelaySender(MailrelayConfig{
+		APIKey:      "tok",
+		BaseURL:     srv.URL,
+		DefaultFrom: "no-reply@builtlab.io.vn",
+		HTTPClient:  srv.Client(),
+	})
+
+	_, err := sender.Send(context.Background(), domain.RenderedMessage{
+		NotificationID: "ntf_mr_hdr",
+		Channel:        domain.ChannelEmail,
+		Recipient:      domain.Recipient{Email: "user@example.com"},
+		Subject:        "Promo",
+		BodyHTML:       "<p>Promo</p>",
+		Headers: map[string]string{
+			"List-Unsubscribe":      "<https://example.com/unsub>",
+			"list-unsubscribe-post": "List-Unsubscribe=One-Click",
+			"List-Id":               "promo.example.com",
+			"User-Agent":            "custom-ua",
+			"X-Campaign-ID":         "cmp_123",
+			"X-Trace-ID":            "trace_abc",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if len(gotReq.Headers) != 2 {
+		t.Fatalf("expected 2 non-reserved headers, got %v", gotReq.Headers)
+	}
+	if gotReq.Headers["X-Campaign-ID"] != "cmp_123" || gotReq.Headers["X-Trace-ID"] != "trace_abc" {
+		t.Fatalf("unexpected headers preserved: %v", gotReq.Headers)
+	}
+	for _, forbidden := range []string{"List-Unsubscribe", "list-unsubscribe-post", "List-Id", "User-Agent"} {
+		if _, exists := gotReq.Headers[forbidden]; exists {
+			t.Fatalf("reserved header %q should have been stripped", forbidden)
+		}
+	}
+}
