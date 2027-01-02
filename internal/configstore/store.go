@@ -14,6 +14,7 @@ import (
 
 const (
 	CategoryEmailProviders = "email_providers"
+	CategoryFCMProviders   = "fcm_providers"
 	CategoryDelivery       = "delivery"
 	MaskMarker             = "••••"
 )
@@ -92,7 +93,8 @@ func IsSensitiveField(field string) bool {
 	return strings.Contains(k, "key") ||
 		strings.Contains(k, "secret") ||
 		strings.Contains(k, "token") ||
-		strings.Contains(k, "password")
+		strings.Contains(k, "password") ||
+		strings.Contains(k, "service_account")
 }
 
 // MaskItem returns a copy of item with secret fields masked for safe API responses.
@@ -162,6 +164,14 @@ func NewMemoryStore() *MemoryStore {
 				Code:        CategoryEmailProviders,
 				Name:        "Email Providers",
 				Description: "Ordered email delivery providers and credentials for automatic failover.",
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			},
+			CategoryFCMProviders: {
+				ID:          "cat_fcm_providers",
+				Code:        CategoryFCMProviders,
+				Name:        "FCM Push Providers",
+				Description: "Firebase Cloud Messaging HTTP v1 service account credentials (global or per app_id).",
 				CreatedAt:   now,
 				UpdatedAt:   now,
 			},

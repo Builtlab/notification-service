@@ -22,6 +22,7 @@ type Config struct {
 	Mailjet    MailjetConfig
 	Mailrelay  MailrelayConfig
 	SMTP       SMTPConfig
+	FCM        FCMConfig
 	Templates  TemplatesConfig
 	Broker     BrokerConfig
 	RateLimit  RateLimitConfig
@@ -109,6 +110,18 @@ type SMTPConfig struct {
 	Password string
 	TLSMode  string // implicit | starttls | none
 	Timeout  time.Duration
+}
+
+type FCMConfig struct {
+	ProjectID            string
+	ClientEmail          string
+	PrivateKey           string
+	ServiceAccountPath   string
+	ServiceAccountJSON   string
+	ServiceAccountBase64 string
+	BaseURL              string
+	TokenURL             string
+	HTTPTimeout          time.Duration
 }
 
 type TemplatesConfig struct {
@@ -205,6 +218,17 @@ func Load() (Config, error) {
 			Password: getEnv("SMTP_PASSWORD", ""),
 			TLSMode:  strings.ToLower(getEnv("SMTP_TLS_MODE", "implicit")),
 			Timeout:  getDuration("SMTP_TIMEOUT", 10*time.Second),
+		},
+		FCM: FCMConfig{
+			ProjectID:            getEnv("FCM_PROJECT_ID", ""),
+			ClientEmail:          getEnv("FCM_CLIENT_EMAIL", ""),
+			PrivateKey:           getEnv("FCM_PRIVATE_KEY", ""),
+			ServiceAccountPath:   getEnv("FCM_SERVICE_ACCOUNT_PATH", ""),
+			ServiceAccountJSON:   getEnv("FCM_SERVICE_ACCOUNT_JSON", ""),
+			ServiceAccountBase64: getEnv("FCM_SERVICE_ACCOUNT_BASE64", ""),
+			BaseURL:              strings.TrimRight(getEnv("FCM_API_BASE_URL", "https://fcm.googleapis.com"), "/"),
+			TokenURL:             getEnv("FCM_TOKEN_URL", "https://oauth2.googleapis.com/token"),
+			HTTPTimeout:          getDuration("FCM_HTTP_TIMEOUT", 10*time.Second),
 		},
 		Templates: TemplatesConfig{
 			Dir: getEnv("TEMPLATES_DIR", ""),
