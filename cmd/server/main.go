@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,6 +22,7 @@ import (
 	"github.com/QuDaMyker/notification-service/internal/domain"
 	"github.com/QuDaMyker/notification-service/internal/logger"
 	emailprovider "github.com/QuDaMyker/notification-service/internal/provider/email"
+	fcmprovider "github.com/QuDaMyker/notification-service/internal/provider/fcm"
 	"github.com/QuDaMyker/notification-service/internal/ratelimit"
 	"github.com/QuDaMyker/notification-service/internal/service"
 	"github.com/QuDaMyker/notification-service/internal/storage/postgres"
@@ -79,7 +81,14 @@ func run() error {
 		}
 	}
 
-	emailSender, err := buildEmailSenderChain(cfg, providerLimiter, log)
+	var cooldownStore channel.CooldownStore
+	if redisClient != nil {
+		cooldownStore = channel.NewRedisCooldownStore(redisClient, "ntf:cb:provider:", log)
+	} else {
+		cooldownStore = channel.NewMemoryCooldownStore()
+	}
+
+	emailSender, err := buildEmailSenderChain(cfg, providerLimiter, cooldownStore, log)
 	if err != nil {
 		return err
 	}
@@ -120,7 +129,7 @@ func run() error {
 
 	dynamicEmail := channel.NewDynamicSender(domain.ChannelEmail, emailSender, cfg.Email.EffectiveProviders())
 	reloadEmailProviders := func(rctx context.Context) ([]string, error) {
-		next, names, err := buildEmailSenderFromStore(rctx, cfgStore, cfg, providerLimiter, log)
+		next, names, err := buildEmailSenderFromStore(rctx, cfgStore, cfg, providerLimiter, cooldownStore, log)
 		if err != nil {
 			return dynamicEmail.ActiveProviders(), err
 		}
@@ -130,7 +139,7 @@ func run() error {
 			return names, nil
 		}
 		// Fallback to env-configured chain when no enabled DB providers exist
-		envSender, envErr := buildEmailSenderChain(cfg, providerLimiter, log)
+		envSender, envErr := buildEmailSenderChain(cfg, providerLimiter, cooldownStore, log)
 		if envErr == nil && envSender != nil {
 			envNames := cfg.Email.EffectiveProviders()
 			dynamicEmail.Swap(envSender, envNames)
@@ -142,6 +151,36 @@ func run() error {
 		log.Warn("initial dynamic email provider load failed, using env fallback", "error", err)
 	}
 	registry.Register(dynamicEmail)
+
+	var initialFCMSender channel.Sender = fcmprovider.NewStubSender()
+	var initialFCMNames []string
+	if envFCM, fcmErr := buildFCMSenderFromEnv(cfg); fcmErr == nil && envFCM != nil {
+		initialFCMSender = envFCM
+		initialFCMNames = []string{fmt.Sprintf("fcm_v1(env:%s)", envFCM.ProjectID())}
+	}
+	dynamicFCM := channel.NewDynamicSender(domain.ChannelFCM, initialFCMSender, initialFCMNames)
+	reloadFCMProviders := func(rctx context.Context) ([]string, error) {
+		next, names, err := buildFCMSenderFromStore(rctx, cfgStore, cfg, log)
+		if err != nil {
+			return dynamicFCM.ActiveProviders(), err
+		}
+		if next != nil && next.HasAnySender() {
+			dynamicFCM.Swap(next, names)
+			log.Info("reloaded fcm providers from configuration_data", "providers", names)
+			return names, nil
+		}
+		if envFCM, envErr := buildFCMSenderFromEnv(cfg); envErr == nil && envFCM != nil {
+			envNames := []string{fmt.Sprintf("fcm_v1(env:%s)", envFCM.ProjectID())}
+			dynamicFCM.Swap(envFCM, envNames)
+			return envNames, nil
+		}
+		dynamicFCM.Swap(fcmprovider.NewStubSender(), nil)
+		return nil, nil
+	}
+	if _, err := reloadFCMProviders(ctx); err != nil {
+		log.Warn("initial dynamic fcm provider load failed, using env fallback", "error", err)
+	}
+	registry.Register(dynamicFCM)
 	auditLog := audit.NewLogger(auditStore, log)
 	keyManager := apikey.NewManager(apiKeyStore)
 	if redisClient != nil {
@@ -206,13 +245,21 @@ func run() error {
 			policy := loadRateLimitDeferPolicyFromStore(rctx, cfgStore, defaultDeferPolicy)
 			riverBroker.SetRateLimitDeferPolicy(policy)
 		}
-		return reloadEmailProviders(rctx)
+		emailProviders, emailErr := reloadEmailProviders(rctx)
+		fcmProviders, fcmErr := reloadFCMProviders(rctx)
+		combined := append(append([]string(nil), emailProviders...), fcmProviders...)
+		if emailErr != nil {
+			return combined, emailErr
+		}
+		return combined, fcmErr
 	}
 	_, _ = reloadRuntimeConfigs(ctx)
 
 	serverOpts := []httpapi.ServerOption{
 		httpapi.WithAPIKeyManager(keyManager, cfg.Auth.AdminAPIKeys),
 		httpapi.WithConfigStore(cfgStore, reloadRuntimeConfigs),
+		httpapi.WithResendWebhookSecret(cfg.Resend.WebhookSecret),
+		httpapi.WithCooldownStore(cooldownStore),
 	}
 	if cfg.RateLimit.Enabled && cfg.RateLimit.RPS > 0 {
 		var lim ratelimit.QuotaLimiter
@@ -277,7 +324,7 @@ func run() error {
 	return nil
 }
 
-func buildEmailSenderChain(cfg config.Config, limiter ratelimit.QuotaLimiter, log *slog.Logger) (channel.Sender, error) {
+func buildEmailSenderChain(cfg config.Config, limiter ratelimit.QuotaLimiter, cooldownStore channel.CooldownStore, log *slog.Logger) (channel.Sender, error) {
 	providers := cfg.Email.EffectiveProviders()
 	senders := make([]channel.Sender, 0, len(providers))
 	for _, name := range providers {
@@ -290,7 +337,12 @@ func buildEmailSenderChain(cfg config.Config, limiter ratelimit.QuotaLimiter, lo
 		}
 		senders = append(senders, s)
 	}
-	return channel.NewFallbackSenderWithCooldown(senders, cfg.RateLimit.ProviderQuotaCooldown, log), nil
+	return channel.NewFallbackSenderWithOptions(senders, channel.FallbackOptions{
+		QuotaCooldown:               cfg.RateLimit.ProviderQuotaCooldown,
+		LockDailyQuotaUntilMidnight: cfg.RateLimit.ProviderDailyQuotaLockMidnight,
+		CooldownStore:               cooldownStore,
+		Logger:                      log,
+	}), nil
 }
 
 func buildSingleEmailSender(name string, cfg config.Config, log *slog.Logger) (channel.Sender, error) {
@@ -352,6 +404,7 @@ func buildEmailSenderFromStore(
 	store configstore.Store,
 	baseCfg config.Config,
 	limiter ratelimit.QuotaLimiter,
+	cooldownStore channel.CooldownStore,
 	log *slog.Logger,
 ) (channel.Sender, []string, error) {
 	items, err := store.ListItems(ctx, configstore.CategoryEmailProviders)
@@ -384,7 +437,12 @@ func buildEmailSenderFromStore(
 	if len(senders) == 0 {
 		return nil, nil, nil
 	}
-	return channel.NewFallbackSenderWithCooldown(senders, baseCfg.RateLimit.ProviderQuotaCooldown, log), names, nil
+	return channel.NewFallbackSenderWithOptions(senders, channel.FallbackOptions{
+		QuotaCooldown:               baseCfg.RateLimit.ProviderQuotaCooldown,
+		LockDailyQuotaUntilMidnight: baseCfg.RateLimit.ProviderDailyQuotaLockMidnight,
+		CooldownStore:               cooldownStore,
+		Logger:                      log,
+	}), names, nil
 }
 
 func applyProviderOverrides(cfg config.Config, provider string, v map[string]any) config.Config {
@@ -515,4 +573,87 @@ func loadRateLimitDeferPolicyFromStore(
 		return out
 	}
 	return fallback
+}
+
+func buildFCMSenderFromEnv(cfg config.Config) (*fcmprovider.Sender, error) {
+	if cfg.FCM.ServiceAccountJSON == "" &&
+		cfg.FCM.ServiceAccountBase64 == "" &&
+		cfg.FCM.ServiceAccountPath == "" &&
+		cfg.FCM.PrivateKey == "" {
+		return nil, nil
+	}
+	return fcmprovider.NewSender(fcmprovider.Config{
+		ProjectID:            cfg.FCM.ProjectID,
+		ClientEmail:          cfg.FCM.ClientEmail,
+		PrivateKey:           cfg.FCM.PrivateKey,
+		ServiceAccountPath:   cfg.FCM.ServiceAccountPath,
+		ServiceAccountJSON:   cfg.FCM.ServiceAccountJSON,
+		ServiceAccountBase64: cfg.FCM.ServiceAccountBase64,
+		BaseURL:              cfg.FCM.BaseURL,
+		TokenURL:             cfg.FCM.TokenURL,
+		HTTPTimeout:          cfg.FCM.HTTPTimeout,
+	})
+}
+
+func buildFCMSenderFromStore(
+	ctx context.Context,
+	store configstore.Store,
+	baseCfg config.Config,
+	log *slog.Logger,
+) (*fcmprovider.RouterSender, []string, error) {
+	items, err := store.ListItems(ctx, configstore.CategoryFCMProviders)
+	if err != nil {
+		return nil, nil, err
+	}
+	byApp := make(map[string]*fcmprovider.Sender)
+	var defaultSender *fcmprovider.Sender
+	var names []string
+
+	for _, it := range items {
+		if !it.IsEnabled {
+			continue
+		}
+		saJSON := mapString(it.Value, "service_account_json")
+		if saJSON == "" {
+			if saObj, ok := it.Value["service_account"].(map[string]any); ok {
+				if raw, mErr := json.Marshal(saObj); mErr == nil {
+					saJSON = string(raw)
+				}
+			}
+		}
+		s, err := fcmprovider.NewSender(fcmprovider.Config{
+			ProjectID:            mapString(it.Value, "project_id"),
+			ClientEmail:          mapString(it.Value, "client_email"),
+			PrivateKey:           mapString(it.Value, "private_key"),
+			ServiceAccountPath:   mapString(it.Value, "service_account_path"),
+			ServiceAccountJSON:   saJSON,
+			ServiceAccountBase64: mapString(it.Value, "service_account_base64"),
+			BaseURL:              firstNonEmpty(mapString(it.Value, "base_url"), baseCfg.FCM.BaseURL),
+			TokenURL:             firstNonEmpty(mapString(it.Value, "token_url"), baseCfg.FCM.TokenURL),
+			HTTPTimeout:          baseCfg.FCM.HTTPTimeout,
+		})
+		if err != nil {
+			log.Warn("skipping invalid fcm provider config in configuration_data", "key", it.Key, "error", err)
+			continue
+		}
+		appID := strings.ToLower(mapString(it.Value, "app_id"))
+		if appID != "" {
+			byApp[appID] = s
+			names = append(names, fmt.Sprintf("fcm_v1(%s:%s)", appID, s.ProjectID()))
+		} else if defaultSender == nil {
+			defaultSender = s
+			names = append(names, fmt.Sprintf("fcm_v1(default:%s)", s.ProjectID()))
+		}
+	}
+	if defaultSender == nil && len(byApp) == 0 {
+		return nil, nil, nil
+	}
+	return fcmprovider.NewRouterSender(byApp, defaultSender), names, nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return strings.TrimSpace(b)
 }

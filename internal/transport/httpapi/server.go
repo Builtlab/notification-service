@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuDaMyker/notification-service/internal/apikey"
 	"github.com/QuDaMyker/notification-service/internal/audit"
+	"github.com/QuDaMyker/notification-service/internal/channel"
 	"github.com/QuDaMyker/notification-service/internal/configstore"
 	"github.com/QuDaMyker/notification-service/internal/domain"
 	"github.com/QuDaMyker/notification-service/internal/service"
@@ -24,13 +25,15 @@ const (
 
 // Server exposes the HTTP REST API for notification-service.
 type Server struct {
-	dispatcher   *service.Dispatcher
-	auditLog     *audit.Logger
-	keyManager   *apikey.Manager
-	configStore  configstore.Store
-	configReload ConfigReloadFunc
-	log          *slog.Logger
-	handler      http.Handler
+	dispatcher          *service.Dispatcher
+	auditLog            *audit.Logger
+	keyManager          *apikey.Manager
+	configStore         configstore.Store
+	configReload        ConfigReloadFunc
+	resendWebhookSecret string
+	cooldownStore       channel.CooldownStore
+	log                 *slog.Logger
+	handler             http.Handler
 }
 
 // NewServer creates an HTTP handler with routes and middleware configured.
@@ -48,17 +51,20 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 		}
 	}
 	s := &Server{
-		dispatcher:   dispatcher,
-		auditLog:     auditLog,
-		keyManager:   cfg.keyManager,
-		configStore:  cfg.configStore,
-		configReload: cfg.configReload,
-		log:          log,
+		dispatcher:          dispatcher,
+		auditLog:            auditLog,
+		keyManager:          cfg.keyManager,
+		configStore:         cfg.configStore,
+		configReload:        cfg.configReload,
+		resendWebhookSecret: cfg.resendWebhookSecret,
+		cooldownStore:       cfg.cooldownStore,
+		log:                 log,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
+	mux.HandleFunc("POST /webhooks/resend", s.handleResendWebhook)
 	mux.HandleFunc("POST /api/v1/notifications/send", s.handleSend)
 	mux.HandleFunc("POST /api/v1/notifications/batch", s.handleSendBatch)
 	mux.HandleFunc("POST /api/v1/notifications/retry-failed", s.handleRetryFailed)
@@ -89,6 +95,7 @@ func NewServer(dispatcher *service.Dispatcher, auditLog *audit.Logger, apiKeys [
 	mux.HandleFunc("PUT /api/v1/admin/configurations/{id}", s.handleUpdateConfiguration)
 	mux.HandleFunc("DELETE /api/v1/admin/configurations/{id}", s.handleDeleteConfiguration)
 	mux.HandleFunc("POST /api/v1/admin/configurations/reload", s.handleReloadConfigurations)
+	mux.HandleFunc("DELETE /api/v1/admin/providers/{provider}/cooldown", s.handleClearProviderCooldown)
 
 	// Compose middleware chain: requestID -> recover -> logging -> audit -> auth -> rateLimit -> mux.
 	// Running auth before rateLimit binds per-service DB quotas to the authenticated app_id.

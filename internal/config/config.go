@@ -22,6 +22,7 @@ type Config struct {
 	Mailjet    MailjetConfig
 	Mailrelay  MailrelayConfig
 	SMTP       SMTPConfig
+	FCM        FCMConfig
 	Templates  TemplatesConfig
 	Broker     BrokerConfig
 	RateLimit  RateLimitConfig
@@ -83,9 +84,10 @@ type CloudflareConfig struct {
 }
 
 type ResendConfig struct {
-	APIKey      string
-	BaseURL     string
-	HTTPTimeout time.Duration
+	APIKey        string
+	WebhookSecret string
+	BaseURL       string
+	HTTPTimeout   time.Duration
 }
 
 type MailjetConfig struct {
@@ -110,6 +112,18 @@ type SMTPConfig struct {
 	Timeout  time.Duration
 }
 
+type FCMConfig struct {
+	ProjectID            string
+	ClientEmail          string
+	PrivateKey           string
+	ServiceAccountPath   string
+	ServiceAccountJSON   string
+	ServiceAccountBase64 string
+	BaseURL              string
+	TokenURL             string
+	HTTPTimeout          time.Duration
+}
+
 type TemplatesConfig struct {
 	Dir string
 }
@@ -129,12 +143,13 @@ type BrokerConfig struct {
 }
 
 type RateLimitConfig struct {
-	Enabled               bool
-	RPS                   float64
-	Burst                 int
-	ProviderRPS           float64
-	ProviderBurst         int
-	ProviderQuotaCooldown time.Duration
+	Enabled                        bool
+	RPS                            float64
+	Burst                          int
+	ProviderRPS                    float64
+	ProviderBurst                  int
+	ProviderQuotaCooldown          time.Duration
+	ProviderDailyQuotaLockMidnight bool
 }
 
 // Load loads configuration from environment variables (optionally reading .env first if present).
@@ -180,9 +195,10 @@ func Load() (Config, error) {
 			HTTPTimeout: getDuration("CLOUDFLARE_HTTP_TIMEOUT", 10*time.Second),
 		},
 		Resend: ResendConfig{
-			APIKey:      getEnv("RESEND_API_KEY", ""),
-			BaseURL:     strings.TrimRight(getEnv("RESEND_API_BASE_URL", "https://api.resend.com"), "/"),
-			HTTPTimeout: getDuration("RESEND_HTTP_TIMEOUT", 10*time.Second),
+			APIKey:        getEnv("RESEND_API_KEY", ""),
+			WebhookSecret: getEnv("RESEND_WEBHOOK_SECRET", ""),
+			BaseURL:       strings.TrimRight(getEnv("RESEND_API_BASE_URL", "https://api.resend.com"), "/"),
+			HTTPTimeout:   getDuration("RESEND_HTTP_TIMEOUT", 10*time.Second),
 		},
 		Mailjet: MailjetConfig{
 			APIKey:      getEnv("MAILJET_API_KEY", ""),
@@ -203,6 +219,17 @@ func Load() (Config, error) {
 			TLSMode:  strings.ToLower(getEnv("SMTP_TLS_MODE", "implicit")),
 			Timeout:  getDuration("SMTP_TIMEOUT", 10*time.Second),
 		},
+		FCM: FCMConfig{
+			ProjectID:            getEnv("FCM_PROJECT_ID", ""),
+			ClientEmail:          getEnv("FCM_CLIENT_EMAIL", ""),
+			PrivateKey:           getEnv("FCM_PRIVATE_KEY", ""),
+			ServiceAccountPath:   getEnv("FCM_SERVICE_ACCOUNT_PATH", ""),
+			ServiceAccountJSON:   getEnv("FCM_SERVICE_ACCOUNT_JSON", ""),
+			ServiceAccountBase64: getEnv("FCM_SERVICE_ACCOUNT_BASE64", ""),
+			BaseURL:              strings.TrimRight(getEnv("FCM_API_BASE_URL", "https://fcm.googleapis.com"), "/"),
+			TokenURL:             getEnv("FCM_TOKEN_URL", "https://oauth2.googleapis.com/token"),
+			HTTPTimeout:          getDuration("FCM_HTTP_TIMEOUT", 10*time.Second),
+		},
 		Templates: TemplatesConfig{
 			Dir: getEnv("TEMPLATES_DIR", ""),
 		},
@@ -220,12 +247,13 @@ func Load() (Config, error) {
 			RateLimitDeferNextDayHourUT: getInt("RATE_LIMIT_DEFER_NEXT_DAY_HOUR_UTC", 1),
 		},
 		RateLimit: RateLimitConfig{
-			Enabled:               getBool("RATE_LIMIT_ENABLED", true),
-			RPS:                   getFloat("RATE_LIMIT_RPS", 50),
-			Burst:                 getInt("RATE_LIMIT_BURST", 100),
-			ProviderRPS:           getFloat("PROVIDER_RATE_LIMIT_RPS", 8),
-			ProviderBurst:         getInt("PROVIDER_RATE_LIMIT_BURST", 2),
-			ProviderQuotaCooldown: getDuration("PROVIDER_QUOTA_COOLDOWN", 30*time.Minute),
+			Enabled:                        getBool("RATE_LIMIT_ENABLED", true),
+			RPS:                            getFloat("RATE_LIMIT_RPS", 50),
+			Burst:                          getInt("RATE_LIMIT_BURST", 100),
+			ProviderRPS:                    getFloat("PROVIDER_RATE_LIMIT_RPS", 8),
+			ProviderBurst:                  getInt("PROVIDER_RATE_LIMIT_BURST", 2),
+			ProviderQuotaCooldown:          getDuration("PROVIDER_QUOTA_COOLDOWN", 30*time.Minute),
+			ProviderDailyQuotaLockMidnight: getBool("PROVIDER_DAILY_QUOTA_LOCK_MIDNIGHT", true),
 		},
 	}
 

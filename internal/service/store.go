@@ -126,6 +126,8 @@ type NotificationSummary struct {
 	Template          string         `json:"template,omitempty"`
 	Subject           string         `json:"subject,omitempty"`
 	Status            domain.Status  `json:"status"`
+	DeliveryEvent     string         `json:"delivery_event,omitempty"`
+	DeliveredAt       *time.Time     `json:"delivered_at,omitempty"`
 	Provider          string         `json:"provider,omitempty"`
 	ProviderMessageID string         `json:"provider_message_id,omitempty"`
 	Attempts          int            `json:"attempts"`
@@ -166,6 +168,8 @@ type Store interface {
 	ListAttempts(ctx context.Context, notificationID string) ([]DeliveryAttempt, error)
 	GetByID(ctx context.Context, id string) (domain.SendResult, bool, error)
 	GetPayload(ctx context.Context, id string) (domain.Notification, domain.SendResult, bool, error)
+	GetByProviderMessageID(ctx context.Context, provider, messageID string) (domain.Notification, domain.SendResult, bool, error)
+	ApplyDeliveryEvent(ctx context.Context, notificationID string, status domain.Status, deliveryEvent, errMsg string, deliveredAt *time.Time) error
 	GetByIdempotencyKey(ctx context.Context, key string) (domain.SendResult, bool, error)
 	List(ctx context.Context, filter ListFilter) ([]NotificationSummary, error)
 	ListBatches(ctx context.Context, filter BatchFilter) ([]BatchSummary, error)
@@ -257,9 +261,9 @@ func (s *MemoryStore) GetMetrics(_ context.Context, window time.Duration) (Metri
 		res := entry.record.Result
 		report.Summary.Total++
 		switch res.Status {
-		case domain.StatusSent:
+		case domain.StatusSent, domain.StatusDelivered:
 			report.Summary.Sent++
-		case domain.StatusFailed:
+		case domain.StatusFailed, domain.StatusBounced:
 			report.Summary.Failed++
 		case domain.StatusQueued:
 			report.Summary.Queued++
@@ -273,9 +277,9 @@ func (s *MemoryStore) GetMetrics(_ context.Context, window time.Duration) (Metri
 			chMap[res.Channel] = cm
 		}
 		cm.Total++
-		if res.Status == domain.StatusSent {
+		if res.Status == domain.StatusSent || res.Status == domain.StatusDelivered {
 			cm.Sent++
-		} else if res.Status == domain.StatusFailed {
+		} else if res.Status == domain.StatusFailed || res.Status == domain.StatusBounced {
 			cm.Failed++
 		}
 
@@ -289,9 +293,9 @@ func (s *MemoryStore) GetMetrics(_ context.Context, window time.Duration) (Metri
 			appMap[appID] = am
 		}
 		am.Total++
-		if res.Status == domain.StatusSent {
+		if res.Status == domain.StatusSent || res.Status == domain.StatusDelivered {
 			am.Sent++
-		} else if res.Status == domain.StatusFailed {
+		} else if res.Status == domain.StatusFailed || res.Status == domain.StatusBounced {
 			am.Failed++
 		}
 
@@ -396,6 +400,79 @@ func (s *MemoryStore) GetPayload(_ context.Context, id string) (domain.Notificat
 	}, entry.record.Result, true, nil
 }
 
+func (s *MemoryStore) GetByProviderMessageID(_ context.Context, provider, messageID string) (domain.Notification, domain.SendResult, bool, error) {
+	if messageID == "" {
+		return domain.Notification{}, domain.SendResult{}, false, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	now := time.Now().UTC()
+	var (
+		matched storeEntry
+		found   bool
+	)
+	for _, entry := range s.byID {
+		if now.After(entry.expiresAt) {
+			continue
+		}
+		if entry.record.Result.ProviderMessageID != messageID {
+			continue
+		}
+		if provider != "" && entry.record.Result.Provider != provider {
+			continue
+		}
+		if !found || entry.record.Result.UpdatedAt.After(matched.record.Result.UpdatedAt) {
+			matched = entry
+			found = true
+		}
+	}
+	if !found {
+		return domain.Notification{}, domain.SendResult{}, false, nil
+	}
+	if matched.record.Payload != nil {
+		return *matched.record.Payload, matched.record.Result, true, nil
+	}
+	return domain.Notification{
+		ID:        matched.record.Result.NotificationID,
+		TraceID:   matched.record.TraceID,
+		AppID:     matched.record.AppID,
+		Channel:   matched.record.Result.Channel,
+		From:      matched.record.From,
+		FromName:  matched.record.FromName,
+		Recipient: matched.record.Recipient,
+		Template:  matched.record.Template,
+		Subject:   matched.record.Subject,
+		Metadata:  matched.record.Metadata,
+		CreatedAt: matched.record.Result.CreatedAt,
+	}, matched.record.Result, true, nil
+}
+
+func (s *MemoryStore) ApplyDeliveryEvent(_ context.Context, notificationID string, status domain.Status, deliveryEvent, errMsg string, deliveredAt *time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.byID[notificationID]
+	if !ok {
+		return nil
+	}
+	if status != "" {
+		entry.record.Result.Status = status
+	}
+	if deliveryEvent != "" {
+		entry.record.Result.DeliveryEvent = deliveryEvent
+	}
+	if errMsg != "" || status == domain.StatusDelivered || status == domain.StatusSent {
+		entry.record.Result.Error = errMsg
+	}
+	if deliveredAt != nil {
+		t := deliveredAt.UTC()
+		entry.record.Result.DeliveredAt = &t
+	}
+	entry.record.Result.UpdatedAt = time.Now().UTC()
+	s.byID[notificationID] = entry
+	return nil
+}
+
 func (s *MemoryStore) List(_ context.Context, filter ListFilter) ([]NotificationSummary, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -432,6 +509,8 @@ func (s *MemoryStore) List(_ context.Context, filter ListFilter) ([]Notification
 			Template:          rec.Template,
 			Subject:           rec.Subject,
 			Status:            rec.Result.Status,
+			DeliveryEvent:     rec.Result.DeliveryEvent,
+			DeliveredAt:       rec.Result.DeliveredAt,
 			Provider:          rec.Result.Provider,
 			ProviderMessageID: rec.Result.ProviderMessageID,
 			Attempts:          rec.Result.Attempts,
@@ -494,9 +573,9 @@ func (s *MemoryStore) ListBatches(_ context.Context, filter BatchFilter) ([]Batc
 		}
 		b.Total++
 		switch rec.Result.Status {
-		case domain.StatusSent:
+		case domain.StatusSent, domain.StatusDelivered:
 			b.Sent++
-		case domain.StatusFailed:
+		case domain.StatusFailed, domain.StatusBounced:
 			b.Failed++
 		case domain.StatusQueued:
 			b.Queued++

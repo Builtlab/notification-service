@@ -424,6 +424,233 @@ func isBulkNotification(n domain.Notification) bool {
 	return strings.Contains(t, "promotion") || strings.Contains(t, "campaign") || strings.Contains(t, "newsletter")
 }
 
+// WebhookDeliveryEvent represents an asynchronous provider delivery status callback
+// (e.g. Resend email.delivered / email.bounced / email.failed).
+type WebhookDeliveryEvent struct {
+	Provider          string
+	ProviderMessageID string
+	EventType         string
+	Reason            string
+	OccurredAt        time.Time
+}
+
+// WebhookProcessResult summarizes the effect of a provider delivery webhook.
+type WebhookProcessResult struct {
+	NotificationID    string        `json:"notification_id,omitempty"`
+	AppID             string        `json:"app_id,omitempty"`
+	Template          string        `json:"template,omitempty"`
+	Action            string        `json:"action"` // updated | fallback_enqueued | fallback_sent | ignored
+	Status            domain.Status `json:"status,omitempty"`
+	DeliveryEvent     string        `json:"delivery_event,omitempty"`
+	FallbackTriggered bool          `json:"fallback_triggered,omitempty"`
+}
+
+// HandleProviderWebhook reconciles async provider delivery callbacks with stored notifications.
+// For transactional emails (non-bulk/non-promotion) that fail asynchronously at the provider
+// (e.g. Resend email.failed), it automatically re-dispatches once through the fallback chain
+// with the failed provider excluded.
+func (d *Dispatcher) HandleProviderWebhook(ctx context.Context, ev WebhookDeliveryEvent) (WebhookProcessResult, error) {
+	msgID := strings.TrimSpace(ev.ProviderMessageID)
+	eventType := strings.ToLower(strings.TrimSpace(ev.EventType))
+	if msgID == "" || eventType == "" {
+		return WebhookProcessResult{Action: "ignored"}, nil
+	}
+
+	n, existing, ok, err := d.store.GetByProviderMessageID(ctx, ev.Provider, msgID)
+	if err != nil {
+		return WebhookProcessResult{}, err
+	}
+	if !ok {
+		return WebhookProcessResult{Action: "ignored", DeliveryEvent: eventType}, nil
+	}
+
+	// Ignore stale webhook events from an earlier provider attempt after fallback already replaced it.
+	if existing.ProviderMessageID != "" && existing.ProviderMessageID != msgID {
+		return WebhookProcessResult{
+			NotificationID: existing.NotificationID,
+			AppID:          n.AppID,
+			Template:       n.Template,
+			Action:         "ignored",
+			Status:         existing.Status,
+			DeliveryEvent:  eventType,
+		}, nil
+	}
+
+	occurred := ev.OccurredAt
+	if occurred.IsZero() {
+		occurred = time.Now().UTC()
+	}
+
+	switch eventType {
+	case "email.delivered":
+		if err := d.store.ApplyDeliveryEvent(ctx, existing.NotificationID, domain.StatusDelivered, eventType, "", &occurred); err != nil {
+			return WebhookProcessResult{}, err
+		}
+		return WebhookProcessResult{
+			NotificationID: existing.NotificationID,
+			AppID:          n.AppID,
+			Template:       n.Template,
+			Action:         "updated",
+			Status:         domain.StatusDelivered,
+			DeliveryEvent:  eventType,
+		}, nil
+
+	case "email.bounced":
+		reason := strings.TrimSpace(ev.Reason)
+		if reason == "" {
+			reason = "provider reported email bounced"
+		}
+		if err := d.store.ApplyDeliveryEvent(ctx, existing.NotificationID, domain.StatusBounced, eventType, reason, nil); err != nil {
+			return WebhookProcessResult{}, err
+		}
+		d.recordAttempt(ctx, DeliveryAttempt{
+			NotificationID: existing.NotificationID,
+			AttemptNumber:  existing.Attempts,
+			Provider:       ev.Provider,
+			Status:         domain.StatusBounced,
+			Error:          reason,
+			CreatedAt:      occurred,
+		})
+		return WebhookProcessResult{
+			NotificationID: existing.NotificationID,
+			AppID:          n.AppID,
+			Template:       n.Template,
+			Action:         "updated",
+			Status:         domain.StatusBounced,
+			DeliveryEvent:  eventType,
+		}, nil
+
+	case "email.failed":
+		reason := strings.TrimSpace(ev.Reason)
+		if reason == "" {
+			reason = fmt.Sprintf("provider %s async delivery failed (%s)", ev.Provider, eventType)
+		}
+		d.recordAttempt(ctx, DeliveryAttempt{
+			NotificationID: existing.NotificationID,
+			AttemptNumber:  existing.Attempts,
+			Provider:       ev.Provider,
+			Status:         domain.StatusFailed,
+			Error:          reason,
+			CreatedAt:      occurred,
+		})
+
+		alreadyFallbacked := n.Metadata != nil && n.Metadata["webhook_fallback_done"] == "true"
+		if !isBulkNotification(n) && !alreadyFallbacked && existing.Attempts < maxManualRetries {
+			fallbackNotif := n
+			fallbackNotif.ID = existing.NotificationID
+			fallbackNotif.ScheduledAt = nil
+			if fallbackNotif.CreatedAt.IsZero() {
+				fallbackNotif.CreatedAt = existing.CreatedAt
+			}
+			metaCopy := make(map[string]string, len(n.Metadata)+2)
+			for k, v := range n.Metadata {
+				metaCopy[k] = v
+			}
+			metaCopy["webhook_fallback_done"] = "true"
+			if prev := strings.TrimSpace(metaCopy["exclude_providers"]); prev != "" {
+				metaCopy["exclude_providers"] = prev + "," + ev.Provider
+			} else {
+				metaCopy["exclude_providers"] = ev.Provider
+			}
+			fallbackNotif.Metadata = metaCopy
+
+			rendered, renderErr := d.render(ctx, fallbackNotif)
+			if renderErr == nil {
+				if d.publisher != nil {
+					fallbackNotif.Async = true
+					queued := domain.SendResult{
+						NotificationID: existing.NotificationID,
+						Channel:        fallbackNotif.Channel,
+						Provider:       existing.Provider,
+						Status:         domain.StatusQueued,
+						Attempts:       existing.Attempts + 1,
+						Error:          "",
+						CreatedAt:      existing.CreatedAt,
+						UpdatedAt:      time.Now().UTC(),
+					}
+					if pubErr := d.publisher.Publish(ctx, fallbackNotif); pubErr == nil {
+						d.saveRecord(ctx, fallbackNotif, rendered.Subject, queued, false)
+						d.log.Warn("provider async email.failed triggered automatic fallback re-enqueue",
+							"notification_id", existing.NotificationID,
+							"failed_provider", ev.Provider,
+							"template", fallbackNotif.Template,
+							"reason", reason,
+						)
+						return WebhookProcessResult{
+							NotificationID:    existing.NotificationID,
+							AppID:             n.AppID,
+							Template:          n.Template,
+							Action:            "fallback_enqueued",
+							Status:            domain.StatusQueued,
+							DeliveryEvent:     eventType,
+							FallbackTriggered: true,
+						}, nil
+					}
+				} else {
+					res, sendErr := d.deliverWithRetry(ctx, fallbackNotif, rendered)
+					if sendErr == nil {
+						return WebhookProcessResult{
+							NotificationID:    existing.NotificationID,
+							AppID:             n.AppID,
+							Template:          n.Template,
+							Action:            "fallback_sent",
+							Status:            res.Status,
+							DeliveryEvent:     eventType,
+							FallbackTriggered: true,
+						}, nil
+					}
+				}
+			}
+		}
+
+		if err := d.store.ApplyDeliveryEvent(ctx, existing.NotificationID, domain.StatusFailed, eventType, reason, nil); err != nil {
+			return WebhookProcessResult{}, err
+		}
+		return WebhookProcessResult{
+			NotificationID: existing.NotificationID,
+			AppID:          n.AppID,
+			Template:       n.Template,
+			Action:         "updated",
+			Status:         domain.StatusFailed,
+			DeliveryEvent:  eventType,
+		}, nil
+
+	case "email.complained", "email.delivery_delayed", "email.sent":
+		// Record provider telemetry event without regressing terminal statuses.
+		if existing.Status == domain.StatusDelivered || existing.Status == domain.StatusBounced || existing.Status == domain.StatusFailed {
+			return WebhookProcessResult{
+				NotificationID: existing.NotificationID,
+				AppID:          n.AppID,
+				Template:       n.Template,
+				Action:         "ignored",
+				Status:         existing.Status,
+				DeliveryEvent:  eventType,
+			}, nil
+		}
+		if err := d.store.ApplyDeliveryEvent(ctx, existing.NotificationID, "", eventType, "", nil); err != nil {
+			return WebhookProcessResult{}, err
+		}
+		return WebhookProcessResult{
+			NotificationID: existing.NotificationID,
+			AppID:          n.AppID,
+			Template:       n.Template,
+			Action:         "updated",
+			Status:         existing.Status,
+			DeliveryEvent:  eventType,
+		}, nil
+
+	default:
+		return WebhookProcessResult{
+			NotificationID: existing.NotificationID,
+			AppID:          n.AppID,
+			Template:       n.Template,
+			Action:         "ignored",
+			Status:         existing.Status,
+			DeliveryEvent:  eventType,
+		}, nil
+	}
+}
+
 // GetStatus returns the latest known delivery result for a notification ID.
 func (d *Dispatcher) GetStatus(ctx context.Context, id string) (domain.SendResult, error) {
 	res, ok, err := d.store.GetByID(ctx, id)
